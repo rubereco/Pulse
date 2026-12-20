@@ -77,6 +77,29 @@ static int replayHistory(void){
     diskCount=savedDisks;adaptive=TRUE;return 0;
 }
 int main(int argc,char **argv){
+    // Explicit, network-only check. Never launch the downloaded file or request UAC.
+    if(argc==2&&!strcmp(argv[1],"--check-setup")){
+        WCHAR dir[MAX_PATH],path[MAX_PATH];
+        DWORD len=GetTempPathW(COUNT(dir),dir);
+        CHECK(len&&len<MAX_PATH-50);
+        swprintf(path,COUNT(path),L"%lsPulseSetupTest-%lu.exe",dir,GetCurrentProcessId());
+        HANDLE file=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            NULL,CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY,NULL);
+        CHECK(file!=INVALID_HANDLE_VALUE);
+        BOOL downloaded=downloadSetup(file);
+        CloseHandle(file);
+        file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+        BOOL verified=downloaded&&file!=INVALID_HANDLE_VALUE&&verifySetup(file,path);
+        if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);
+        file=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,0,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+        DWORD n=0;
+        BOOL rejected=file!=INVALID_HANDLE_VALUE&&WriteFile(file,"!",1,&n,NULL)&&n==1&&!verifySetup(file,path);
+        if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);
+        CHECK(DeleteFileW(path));
+        CHECK(downloaded);CHECK(verified);CHECK(rejected);
+        puts("Verified official PawnIO installer and rejected modified copy. No installation.");
+        return 0;
+    }
     unsigned vendorB=0x68747541,vendorD=0x69746e65,vendorC=0x444d4163;
     CHECK(amdFamily(vendorB,vendorD,vendorC,0x00800f00)==0x17);
     CHECK(amdFamily(vendorB,vendorD,vendorC,0x00a00f00)==0x19);
@@ -165,6 +188,19 @@ int main(int argc,char **argv){
     window=CreateWindowW(cls.lpszClassName,L"Pulse tests",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
         20,20,1056,751,NULL,NULL,cls.hInstance,NULL);
     CHECK(window&&grid&&searchBox);ShowWindow(window,SW_SHOWNOACTIVATE);started=TRUE;
+    SensorState actual=sensorState;
+    sensorState=SENSOR_MISSING;layout();CHECK(!IsWindowVisible(buttons[SENSORS]));
+    temporary=FALSE;
+    for(int state=SENSOR_UNSUPPORTED;state<=SENSOR_READY;state++){
+        sensorState=(SensorState)state;
+        BOOL available=state==SENSOR_MISSING||state==SENSOR_DENIED;
+        int pages[]={OVERVIEW,SETTINGS,CORES,TASKS};
+        for(int i=0;i<COUNT(pages);i++){
+            view=pages[i];layout();
+            CHECK(!!IsWindowVisible(buttons[SENSORS])==(available&&view!=TASKS));
+        }
+    }
+    temporary=TRUE;view=OVERVIEW;sensorState=actual;layout();
     updateOptions();showInterval();
     command(SETTINGS);command(EXEC_PAGE);pump();
     CHECK(view==EXEC_PAGE&&IsWindowVisible(buttons[MODE0]));

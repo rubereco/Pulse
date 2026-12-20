@@ -65,6 +65,8 @@ static const WCHAR *currentPlacement(void){
 }
 // Signed PawnIO AMD Family 17 module, fixed read-only requests.
 static HANDLE sensor=INVALID_HANDLE_VALUE;
+typedef enum {SENSOR_UNSUPPORTED,SENSOR_MISSING,SENSOR_DENIED,SENSOR_ERROR,SENSOR_READY} SensorState;
+static SensorState sensorState;
 static const WCHAR *sensorStatus=L"Unsupported CPU";
 static double energyUnit;
 typedef struct {DWORD energy; double at;} Energy;
@@ -104,15 +106,18 @@ static void openSensor(void){
     tctlOffset=thermalOffset(family,model);
     sensor=CreateFileW(L"\\\\?\\GLOBALROOT\\Device\\PawnIO",3,3,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
     if(sensor==INVALID_HANDLE_VALUE){
-        sensorStatus=GetLastError()==ERROR_ACCESS_DENIED?L"Restart Pulse as administrator":L"PawnIO driver unavailable";return;
+        DWORD error=GetLastError();
+        sensorState=error==ERROR_ACCESS_DENIED?SENSOR_DENIED:
+            error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND?SENSOR_MISSING:SENSOR_ERROR;
+        sensorStatus=sensorState==SENSOR_DENIED?L"Restart Pulse as administrator":L"PawnIO driver unavailable";return;
     }
     HRSRC res=FindResourceW(NULL,MAKEINTRESOURCEW(101),RT_RCDATA);
     DWORD n,unit;
     if(!res||!DeviceIoControl(sensor,(41394u<<16)|(0x821<<2),LockResource(LoadResource(NULL,res)),
         SizeofResource(NULL,res),NULL,0,&n,NULL)){
-        CloseHandle(sensor);sensor=INVALID_HANDLE_VALUE;sensorStatus=L"Sensor module unavailable";return;
+        CloseHandle(sensor);sensor=INVALID_HANDLE_VALUE;sensorState=SENSOR_ERROR;sensorStatus=L"Sensor module unavailable";return;
     }
-    sensorStatus=L"CPU package";
+    sensorState=SENSOR_READY;sensorStatus=L"CPU package";
     if(readSensor(UNIT,&unit))energyUnit=1.0/(1u<<((unit>>8)&31));
 }
 static double temperature(void){

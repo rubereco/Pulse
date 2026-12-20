@@ -128,7 +128,15 @@ The earlier .NET source is in previous/. Run previous\build.cmd to create previo
 - **Windows fallback** — Missing GPU load and dedicated memory readings use Windows performance counters about once per second when available. Load shows the busiest engine. Without a vendor API, Pulse chooses the AMD or NVIDIA adapter with the most dedicated memory. Shared system memory is excluded. Unavailable readings show a dash.
 - **Test coverage** — Ryzen 7 3800X and GeForce RTX 2070 on real hardware, including the Windows fallback. Radeon decoding and additional AMD family IDs have simulated tests. Other models remain unverified.
 
-For supported Ryzen sensors, download the signed installer linked under Third-party components, install PawnIO once, then restart Pulse. If Pulse reports access denied, use Run as administrator. To remove the driver, close Pulse and uninstall PawnIO in Windows Installed apps. Other applications may also use that driver.
+### Enable advanced sensors
+
+On supported AMD CPUs, choose **Enable advanced sensors** in the CPU card, CPU details or Settings. The button appears when PawnIO is missing or access requires elevation. Ordinary launches still work without administrator permissions.
+
+1. Confirm the restart and approve the Windows administrator prompt. The entire new Pulse process runs elevated for that session.
+2. If PawnIO is missing, Pulse downloads the official 2.2.0 installer from GitHub and verifies its SHA-256 and Windows signature before opening setup. Choose the signed driver. Existing installations skip this download.
+3. Keep the original window open until the replacement appears. A successful restart clears in-memory history. Canceling the prompt or failing setup leaves the original session running. If setup requests a Windows restart, reboot and try again.
+
+PawnIO stays installed after Pulse exits. To remove it, close Pulse and uninstall PawnIO in Windows Installed apps. Other applications may also use that driver.
 
 ## Build and verification
 
@@ -139,7 +147,7 @@ The source is in native/. Close Pulse before rebuilding. The build scripts use Z
     .\PulseTest.exe --windows-gpu
     .\benchmark.ps1 -Seconds 15
 
-Tests verify live counters, CPU grouping, memory accounting, sorting, filtering, process selection, refresh controls and minimization. The end-task action is deliberately excluded. Inspect the printed live readings for hardware availability. The benchmark opens five instances sequentially, with six seconds of warmup each. Leave them in the initial view. benchmark.csv records elapsed time, SHA-256, process CPU time and memory sampled once per second.
+Tests verify live counters, CPU grouping, memory accounting, sorting, filtering, process selection, refresh controls, sensor button visibility and minimization. The end-task action is deliberately excluded. An optional `.\PulseTest.exe --check-setup` downloads and verifies the installer, checks rejection of a modified copy and deletes the test file without launching setup. Inspect the printed live readings for hardware availability. The benchmark opens five instances sequentially, with six seconds of warmup each. Leave them in the initial view. benchmark.csv records elapsed time, SHA-256, process CPU time and memory sampled once per second.
 
 Machine CPU is process CPU time divided by wall time and logical processor count. CorePercent uses one logical processor as its denominator. Resident memory includes shared pages. Private committed bytes can include nonresident pages. These short desktop measurements exclude startup, independent driver activity, game frame times and GPU rendering costs.
 

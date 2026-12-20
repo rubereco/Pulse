@@ -18,7 +18,7 @@
 #include "execution.h"
 
 
-enum {OVERVIEW=1,TASKS,CORES,RAM,GUIDE,INTERVAL,PAUSE,NEXT,END_TASK,DISKS,HISTORY,SETTINGS,APPLY,RECORD,TRAY,RETURN_VIEW,LIVE,CLEAR,RESCAN,PRESET1,PRESET2,PRESET5,FREQ1,FREQ2,FREQ5,FREQ10,FREQ30,LOG_CPU,LOG_GPU,LOG_RAM,LOG_VRAM,LOG_DISK,LOG_CORE,H_SUM,H_CPU,H_GPU,H_RAM,H_DISK,H_NEXT,BENCH,RUN_TEST,SHORT_TEST,MID_TEST,LONG_TEST,MODE_TEST,EXEC_PAGE,MODE0,MODE1,MODE2,MODE3,MODE4,MODE5,READ_RESULTS,ADAPT,BATCH,RANGES,LAST};
+enum {OVERVIEW=1,TASKS,CORES,RAM,GUIDE,INTERVAL,PAUSE,NEXT,END_TASK,DISKS,HISTORY,SETTINGS,APPLY,RECORD,TRAY,RETURN_VIEW,LIVE,CLEAR,RESCAN,PRESET1,PRESET2,PRESET5,FREQ1,FREQ2,FREQ5,FREQ10,FREQ30,LOG_CPU,LOG_GPU,LOG_RAM,LOG_VRAM,LOG_DISK,LOG_CORE,H_SUM,H_CPU,H_GPU,H_RAM,H_DISK,H_NEXT,BENCH,RUN_TEST,SHORT_TEST,MID_TEST,LONG_TEST,MODE_TEST,EXEC_PAGE,MODE0,MODE1,MODE2,MODE3,MODE4,MODE5,READ_RESULTS,ADAPT,BATCH,RANGES,SENSORS,LAST};
 static HWND window,buttons[LAST];
 static int view=OVERVIEW,w,h,interval=1000,page,returnView=OVERVIEW;
 static BOOL paused,started;
@@ -144,6 +144,7 @@ static void plot(HDC dc,int x,int y,int width,int height,int index,COLORREF colo
     SetDCBrushColor(dc,color);SelectObject(dc,GetStockObject(NULL_PEN));SelectObject(dc,GetStockObject(DC_BRUSH));
     Ellipse(dc,p.x-3,p.y-3,p.x+4,p.y+4);
 }
+static BOOL offerSensors(void);
 static void overview(HDC dc){
     label(dc,24,85,300,23,white,0,L"System overview");
     label(dc,330,95,w-354,14,dim,1,L"Last 60 seconds   /   %ls refresh",intervalTitle(interval));
@@ -164,6 +165,7 @@ static void overview(HDC dc){
         label(dc,x+20,y+ch-68,100,12,dim,0,L"60 sec ago");
         label(dc,x+20,y+ch-68,cw-40,12,dim,1,L"Load   •   0–100%%");
         if(i)label(dc,x+20,y+ch-37,cw-40,14,dim,0,L"Clock  %ls       Fan  %ls",number(nv.mhz,0,L" MHz"),number(nv.rpmPct,0,L"%"));
+        else if(offerSensors())label(dc,x+20,y+ch-37,cw-230,14,dim,0,L"%d cores   ·   %d threads",coreCount,threadCount);
         else label(dc,x+20,y+ch-37,cw-40,14,dim,0,L"%d cores   ·   %d threads   ·   %ls",coreCount,threadCount,sensorStatus);
     }
     int step=(w-32)/3,y=152+ch;
@@ -181,7 +183,7 @@ static void overview(HDC dc){
 }
 static void coreView(HDC dc){
     label(dc,134,85,150,22,white,0,L"CPU details");
-    label(dc,284,90,w-510,16,dim,0,L"Package    %ls     /     %ls",number(temp,1,L" °C"),number(watts,1,L" W"));
+    if(!offerSensors())label(dc,284,90,w-510,16,dim,0,L"Package    %ls     /     %ls",number(temp,1,L" °C"),number(watts,1,L" W"));
     label(dc,w-230,88,116,17,mint,1,L"%ls total",number(cpu,0,L"%"));
     if(!coreCount){label(dc,24,150,500,16,dim,0,L"Processor topology unavailable");return;}
     int cw=(w-84)/4,ch=(h-232)/2;
@@ -247,6 +249,7 @@ static void ramView(HDC dc){
 }
 
 #include "benchmark.h"
+#include "sensor_setup.h"
 #include "views.h"
 static void draw(HDC dc,RECT r){
     SetBkMode(dc,TRANSPARENT);
@@ -341,6 +344,8 @@ static void layout(void){
     place(RUN_TEST,w-205,139,160,35,view==BENCH);
     for(int i=0;i<3;i++)place(SHORT_TEST+i,186+i*82,139,76,35,view==BENCH);
     place(APPLY,260,169,85,33,settings);
+    place(SENSORS,home?24+(w-64)/2-218:settings?w-248:284,home?bottom-61:settings?169:83,
+        202,33,offerSensors()&&(home||settings||view==CORES));
     for(int i=0;i<3;i++)place(PRESET1+i,367+i*73,169,66,33,settings);
     place(RECORD,settings?w-183:w-160,settings?265:83,136,35,settings||timeline);
     place(ADAPT,w-183,314,136,33,settings);
@@ -466,6 +471,7 @@ static void command(int id){
         detailPage++;InvalidateRect(window,NULL,FALSE);return;
     }
     switch(id){
+    case SENSORS:enableSensors();break;
     case EXEC_PAGE:changeView(EXEC_PAGE);break;
     case BENCH:
         if(view==EXEC_PAGE&&!bench.modes&&!bench.running)command(MODE_TEST);
@@ -556,7 +562,8 @@ static void createControls(HWND owner){
         L"Details  ›",L"History",L"Settings",L"Apply",L"Start recording",L"Off",L"‹  Back",L"Latest",L"Clear",L"Rescan",L"1 s",L"2 s",L"5 s",
         L"1 s",L"2 s",L"5 s",L"10 s",L"30 s",L"CPU",L"GPU",L"RAM",L"VRAM",L"Disks",L"Cores",
         L"Summary",L"Cores",L"GPU",L"Memory",L"Disks",L"Next  ›",L"Benchmark",L"Run comparison",L"1 min",L"3 min",L"5 min",
-        L"Test modes",L"Execution",L"Standard",L"Below normal",L"Eco",L"Prefer low",L"Pinned",L"Gaming",L"Text results",L"Adaptive",L"Batch",L"Average"};
+        L"Test modes",L"Execution",L"Standard",L"Below normal",L"Eco",L"Prefer low",L"Pinned",L"Gaming",L"Text results",L"Adaptive",L"Batch",L"Average",L"Enable advanced sensors"};
+    _Static_assert(COUNT(names)==LAST,"Missing button caption");
     for(int i=1;i<LAST;i++)
         buttons[i]=CreateWindowW(L"BUTTON",names[i],WS_CHILD|WS_TABSTOP|BS_OWNERDRAW|(i<NEXT?WS_VISIBLE:0),0,0,0,0,owner,(HMENU)(INT_PTR)i,NULL,NULL);
     if(!lowCount)for(int i=PREFER;i<MODE_COUNT;i++)EnableWindow(buttons[MODE0+i],FALSE);
@@ -657,6 +664,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:paint(hwnd);return 0;
     case WM_TIMER:
+        if(wp==4){checkSensorLaunch();return 0;}
         if(wp==3){benchTick();if(view==BENCH&&!inTray)InvalidateRect(hwnd,NULL,FALSE);return 0;}
         // Only the first tick after an early restore has a shortened delay.
         if(firstTick&&wp==firstTick)arm();
@@ -701,7 +709,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(d->itemState&ODS_FOCUS){InflateRect(&r,-2,-2);DrawFocusRect(dc,&r);}
         return TRUE;
     }
-    case WM_DESTROY:releaseCharts();closeTarget();KillTimer(hwnd,1);KillTimer(hwnd,2);removeTray();clearHistory();PostQuitMessage(0);return 0;
+    case WM_DESTROY:if(sensorChild)CloseHandle(sensorChild);releaseCharts();closeTarget();KillTimer(hwnd,1);KillTimer(hwnd,2);removeTray();clearHistory();PostQuitMessage(0);return 0;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
@@ -709,6 +717,8 @@ int WINAPI WinMain(HINSTANCE inst,HINSTANCE prev,LPSTR args,int show){
     (void)prev;
     INITCOMMONCONTROLSEX init={sizeof(init),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&init);
     topology();findLowCpus();openSensor();
+    BOOL install=!strcmp(args,"--install-pawnio");
+    if((install||!strcmp(args,"--advanced-sensors"))&&!prepareAdvancedSensors(install))return 3;
     MEMORYSTATUSEX m={.dwLength=sizeof(m)};GlobalMemoryStatusEx(&m);ram.total=m.ullTotalPhys/GIB;
     WNDCLASSW cls={.lpfnWndProc=proc,.hInstance=inst,.lpszClassName=L"PulseMonitor",.hCursor=LoadCursor(NULL,IDC_ARROW),.hIcon=LoadIconW(inst,MAKEINTRESOURCEW(102))};
     if(!RegisterClassW(&cls))return 1;
