@@ -10,6 +10,8 @@ typedef struct {
     SYSTEMTIME time;
     int groups,cadence,count;
     BOOL gap;
+    BOOL onLow;
+    float sampleMs;
     float cpu,gpu,temp,gtemp,power,gpower,ram,vram,read,write,busy,clock,fan;
     float available,standby,modified,free,commit,limit,rate;
     float *cores;
@@ -85,6 +87,10 @@ static void recordPoint(void){
     if(sessionAt&&now-sessionAt<period*.9)return;
     if(sessionAt&&now-sessionAt>period*2.5)resetHistoryCounters();
     PointSample *s=pushPoint(now);s->gap=!sessionAt;
+    if(temporary){
+        DWORD n=GetCurrentProcessorNumber();
+        s->onLow=n<sizeof(lowMask)*8&&(lowMask&((DWORD_PTR)1<<n))!=0;
+    }
     if(mask&CPU_LOG){
         s->cpu=cpuUsage(recordedTimes);s->temp=temperature();
         s->power=power(64,now,recordedEnergy);
@@ -109,6 +115,7 @@ static void recordPoint(void){
         s->clock=g.mhz;s->fan=g.rpmPct;
     }
     if(mask&DISK_LOG)recordDrives(s);
+    if(temporary)s->sampleMs=(float)((seconds()-now)*1000);
     sessionAt=now;
 }
 static void clearHistory(void){

@@ -1,4 +1,4 @@
-param([string]$Executable='Pulse.exe')
+param([string]$Executable='Pulse.exe',[switch]$Modes)
 $ErrorActionPreference='Stop'
 Add-Type -TypeDefinition @"
 using System;
@@ -24,7 +24,38 @@ try {
     Start-Sleep -Milliseconds 600
     $app.Refresh()
     $w=$app.MainWindowHandle
-    foreach($button in 12,40,41){[void][TrayCheck]::Read($w,273,$button,0)}
+    $buttons=if($Modes){12,46,40,41}else{12,40,41}
+    foreach($button in $buttons){[void][TrayCheck]::Read($w,273,$button,0)}
+    if($Modes){
+        $dest=Join-Path $PSScriptRoot ("benchmark-modes-"+(Get-Date -Format yyyyMMddHHmmss)+".csv")
+        $names='Standard','Below normal','Eco','Prefer low','Pinned','Gaming'
+        $count=0
+        $start=[Diagnostics.Stopwatch]::StartNew()
+        $seen=@{}
+        do{
+            Start-Sleep -Milliseconds 500
+            $running=[TrayCheck]::Read($w,0x8013,0,0)
+            foreach($row in 0..5){
+                $pass=[TrayCheck]::Read($w,0x800f,$row,7)
+                if($pass -lt 1 -or $seen[$row] -eq $pass){continue}
+                $seen[$row]=$pass
+                $v=0..8|ForEach-Object {[TrayCheck]::Read($w,0x800f,$row,$_)}
+                $result=[pscustomobject]@{
+                    Mode=$names[$row];Passes=$pass;Seconds=$v[2]/1000;Samples=$v[3]
+                    CpuMs=$v[0]/10000;MainThreadMs=$v[4]/10000;Cycles=$v[1];LowHits=$v[5]
+                    PollMicroseconds=$v[6];AverageMiB=$v[8]/100
+                    LogicalProcessors=[Environment]::ProcessorCount
+                }
+                $result | Export-Csv -NoTypeInformation -Append -Path $dest
+                "$($result.Mode) x$pass  $($result.CpuMs) ms CPU  $($result.MainThreadMs) ms thread  $($result.Cycles) cycles  $($result.LowHits)/$($result.Samples) low"
+                $count++
+            }
+        }while($running -and $start.Elapsed.TotalSeconds -lt 530)
+        $expected=if($seen.Count -eq 3){6}else{12}
+        if($running -or $count -ne $expected -or ($seen.Values -contains 1)){throw "Incomplete benchmark ($count rows)"}
+        "Saved $dest"
+        return
+    }
     foreach($row in 0..2){
         $timer=[Diagnostics.Stopwatch]::StartNew()
         do{

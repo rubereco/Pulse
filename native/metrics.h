@@ -190,8 +190,8 @@ static void queryMemory(double now,MemoryData *out,DWORD *last,double *stamp){
     }else (*stamp)=0;
 }
 static void memoryDetails(double now){queryMemory(now,&ram,&previousPages,&pageTime);}
-static double ownCpu=NAN,ownRam,impactTime;
-static uint64_t ownTicks;
+static double ownCpu=NAN,ownThread=NAN,ownRam,impactTime;
+static uint64_t ownTicks,threadTicks;
 static void measureSelf(double now){
     PROCESS_MEMORY_COUNTERS mem;
     if(GetProcessMemoryInfo(GetCurrentProcess(),&mem,sizeof(mem)))ownRam=mem.WorkingSetSize/MIB;
@@ -199,7 +199,13 @@ static void measureSelf(double now){
     FILETIME start,end,k,u;
     if(!GetProcessTimes(GetCurrentProcess(),&start,&end,&k,&u))return;
     uint64_t t=ticks(k)+ticks(u);
-    if(impactTime)ownCpu=(t-ownTicks)/1e5/(now-impactTime)/threadCount;
+    if(!GetThreadTimes(GetCurrentThread(),&start,&end,&k,&u))return;
+    uint64_t main=ticks(k)+ticks(u);
+    if(impactTime){
+        ownCpu=(t-ownTicks)/1e5/(now-impactTime)/threadCount;
+        ownThread=(main-threadTicks)/1e5/(now-impactTime);
+    }
+    threadTicks=main;
     ownTicks=t;impactTime=now;
 }
 

@@ -30,15 +30,41 @@ static void capture(const WCHAR *name){
 }
 int main(int argc,char **argv){
     BOOL preview=argc==2&&!strcmp(argv[1],"--preview");
+    BOOL modePreview=argc==2&&!strcmp(argv[1],"--modes-preview");
     INITCOMMONCONTROLSEX init={sizeof(init),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&init);
-    topology();
+    topology();findLowCpus();
+    printf("Eligible low-ranked processors: %ls\n",lowList);
+    DWORD_PTR original,system;
+    CHECK(GetProcessAffinityMask(GetCurrentProcess(),&original,&system));
+    if(lowCount)CHECK(lowMask&&!(lowMask&~original)&&lowMask!=original);
+    CHECK(!applyMode(MODE_COUNT));CHECK(applyMode(STANDARD));
+    CHECK(applyMode(LOW_PRIORITY)&&GetThreadPriority(GetCurrentThread())==THREAD_PRIORITY_BELOW_NORMAL);
+    CHECK(applyMode(ECO)&&GetThreadPriority(GetCurrentThread())==THREAD_PRIORITY_BELOW_NORMAL);
+    if(lowCount){
+        CHECK(applyMode(PREFER));
+        ULONG ids[64],count=0;
+        CHECK(GetThreadSelectedCpuSets(GetCurrentThread(),ids,64,&count)&&count==lowCount);
+        CHECK(applyMode(PINNED));
+        GROUP_AFFINITY actual;
+        CHECK(GetThreadGroupAffinity(GetCurrentThread(),&actual)&&actual.Mask==lowMask);
+        CHECK(applyMode(GAMING)&&GetThreadPriority(GetCurrentThread())==THREAD_PRIORITY_BELOW_NORMAL);
+        CHECK(GetThreadGroupAffinity(GetCurrentThread(),&actual)&&actual.Mask==original);
+        CHECK(GetThreadSelectedCpuSets(GetCurrentThread(),ids,64,&count)&&count==lowCount);
+        CHECK(applyMode(STANDARD));
+        CHECK(GetThreadSelectedCpuSets(GetCurrentThread(),ids,64,&count)&&count==0);
+    }
+    CHECK(applyMode(STANDARD)&&GetThreadPriority(GetCurrentThread())==THREAD_PRIORITY_NORMAL);
     CHECK(fabs(percentCpu(1000,1,16)-6.25)<1e-8);
     CHECK(!wcscmp(cpuText(0),L"No tick")&&!wcscmp(cpuText(.00001),L"<0.0001%"));
     // Positive control before loading the sensor libraries or creating the UI.
     ProcessReading a,b;
-    CHECK(readProcess(GetCurrentProcess(),&a));
+    bench.process=GetCurrentProcess();bench.thread=GetCurrentThread();
+    CHECK(readTarget(&a));
     while(seconds()-a.at<1.0)YieldProcessor();
-    CHECK(readProcess(GetCurrentProcess(),&b));
+    CHECK(readTarget(&b));
+    CHECK(b.thread>a.thread&&b.thread-a.thread<=b.time-a.time+312500);
+    printf("Busy main thread: %.4f%%\n",percentCpu((b.thread-a.thread)/10000.,b.at-a.at,1));
+    bench.process=bench.thread=NULL;
     double measured=(b.time-a.time)/10000.;
     printf("Single busy thread: %.3f ms CPU over %.3f s, %llu cycles, %.4f%% machine (nominal %.4f%%)\n",
         measured,b.at-a.at,b.cycles-a.cycles,percentCpu(measured,b.at-a.at,threadCount),100./threadCount);
@@ -49,9 +75,11 @@ int main(int argc,char **argv){
     WCHAR key[100];swprintf(key,COUNT(key),L"Software\\PulseTest-%lu-%llu",GetCurrentProcessId(),GetTickCount64());
     settingsKey=key;
     interval=175;period=10;mask=GPU_LOG|DISK_LOG;recording=hideToTray=FALSE;
-    savePreferences();CHECK(!saveFailed);
+    CHECK(applyMode(LOW_PRIORITY));savePreferences();CHECK(!saveFailed);
+    CHECK(applyMode(STANDARD));
     interval=2000;mask=ALL_LOG;period=5;recording=hideToTray=TRUE;loadPreferences();
     CHECK(interval==175&&mask==(GPU_LOG|DISK_LOG)&&period==10&&!recording&&!hideToTray);
+    CHECK(execution==LOW_PRIORITY&&applyMode(STANDARD));
     CHECK(RegDeleteKeyW(HKEY_CURRENT_USER,key)==ERROR_SUCCESS);
     temporary=TRUE;interval=2000;mask=ALL_LOG;period=5;recording=hideToTray=TRUE;
     WNDCLASSW cls={.lpfnWndProc=proc,.hInstance=GetModuleHandle(NULL),.lpszClassName=L"PulseTest"};
@@ -60,7 +88,15 @@ int main(int argc,char **argv){
         20,20,1056,751,NULL,NULL,cls.hInstance,NULL);
     CHECK(window&&grid&&searchBox);ShowWindow(window,SW_SHOWNOACTIVATE);started=TRUE;
     updateOptions();showInterval();
-    command(SETTINGS);command(BENCH);pump();
+    command(SETTINGS);command(EXEC_PAGE);pump();
+    CHECK(view==EXEC_PAGE&&IsWindowVisible(buttons[MODE0]));
+    command(MODE1);CHECK(execution==LOW_PRIORITY);
+    command(MODE0);CHECK(execution==STANDARD);
+    if(modePreview)capture(L"local-reports/test-execution.bmp");
+    command(BENCH);pump();
+    CHECK(view==BENCH&&bench.modes&&testCount()==(lowCount?6:3));
+    if(modePreview)capture(L"local-reports/test-modes.bmp");
+    command(MODE_TEST);CHECK(!bench.modes&&testCount()==3);
     CHECK(view==BENCH&&IsWindowVisible(buttons[RUN_TEST]));
     command(MID_TEST);CHECK(bench.duration==180);
     command(LONG_TEST);CHECK(bench.duration==300);

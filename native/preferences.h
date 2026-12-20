@@ -8,9 +8,12 @@ static BOOL validPeriod(int seconds){
     for(int i=0;i<COUNT(periods);i++)if(periods[i]==seconds)return TRUE;
     return FALSE;
 }
-// Only five numeric preferences are persisted. No timestamps, hardware or samples.
+// Only numeric preferences are persisted. No timestamps, hardware or samples.
 typedef struct {DWORD refresh,period,mask,record,tray;} Preferences;
 static void loadPreferences(void){
+    DWORD mode=0,n=sizeof(mode);
+    if(!RegGetValueW(HKEY_CURRENT_USER,settingsKey,L"ExecutionMode",RRF_RT_REG_DWORD,NULL,&mode,&n)&&mode<MODE_COUNT)
+        applyMode(mode);
     Preferences p;
     DWORD size=sizeof(p);
     if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,L"PreferencesV1",RRF_RT_REG_BINARY,NULL,&p,&size)
@@ -21,6 +24,8 @@ static void loadPreferences(void){
 static void savePreferences(void){
     if(temporary)return;
     Preferences p={interval,period,mask,recording,hideToTray};
-    saveFailed=RegSetKeyValueW(HKEY_CURRENT_USER,settingsKey,L"PreferencesV1",REG_BINARY,&p,sizeof(p))!=ERROR_SUCCESS;
+    DWORD mode=execution;
+    saveFailed=RegSetKeyValueW(HKEY_CURRENT_USER,settingsKey,L"ExecutionMode",REG_DWORD,&mode,sizeof(mode))!=ERROR_SUCCESS;
+    saveFailed|=RegSetKeyValueW(HKEY_CURRENT_USER,settingsKey,L"PreferencesV1",REG_BINARY,&p,sizeof(p))!=ERROR_SUCCESS;
 }
 static BOOL gpuRecording(void){return recording && (mask&(GPU_LOG|VRAM_LOG));}

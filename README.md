@@ -13,7 +13,7 @@ Git tracks the source, tests, build and benchmark scripts, icon and signed AMD m
 - In Performance, use Details on CPU, RAM or Disks. Disk activity is the busiest physical drive, alongside combined read and write throughput. The details page shows individual disks, drive letters where available, model, capacity, active time, queue depth and transfer rates. Rescan refreshes the device list. The reader probes physical disk indices 0 through 31. A dash means the counter is unavailable or needs a second reading.
 - History starts automatically by default. Pulse records a sample every five seconds, independently of live refresh. Choose 1, 2, 5, 10 or 30 seconds in Settings. Stop recording disables automatic recording until you turn it back on. Pause is temporary and suspends live updates and recording. Stopping keeps previous samples until you clear history or exit.
 - Minimize to tray is on by default. The minimize button hides Pulse in the Windows notification area. Click its icon to restore or right-click for Open and Exit. Windows controls overflow icon placement. Close and Exit both discard history.
-- Pulse remembers only five preferences under `HKEY_CURRENT_USER\Software\PulseMonitor` in the PreferencesV1 value. These are live refresh, recording interval, enabled groups, recording on/off and minimize to tray. Changes to toggles and preset buttons save immediately. No monitoring samples are uploaded, saved in the registry or written to a log.
+- Pulse stores preferences under `HKEY_CURRENT_USER\Software\PulseMonitor` in the PreferencesV1 and ExecutionMode values. These include live refresh, recording interval, enabled groups, recording on/off, minimize to tray and execution mode. Changes to toggles and preset buttons save immediately. No monitoring samples are uploaded, saved in the registry or written to a log.
 - The rolling two-hour buffer is held in process memory. To rewind, open History, drag the chart, or scroll about 30 seconds at a time. Shift + scroll or the left and right arrow keys step by one sample. Latest returns to live tracking. Switch detail tabs to inspect the same timestamp. Clear removes all points and starts a fresh buffer if still recording.
 - Use `--ms=100` for 0.1 seconds, `--disks` for the disk view, or `--history-seconds=5` for the recording interval. Other flags include `--record`, `--no-history`, `--light` (CPU and RAM only), and `--no-tray`. Benchmark mode ignores and never saves user preferences.
 
@@ -32,9 +32,35 @@ CPU load, energy-based watts, page-ins and disk throughput use differences betwe
 
 These switches control history only. An open live view still reads the metrics it displays. While minimized, live updates stop altogether. Disable both GPU and VRAM to avoid background NVIDIA calls, and disable Cores to skip per-core polling. For the lowest overhead, stop recording before minimizing.
 
+### Execution modes and CPU readings
+
+The footer shows the active mode, Total CPU, Main thread and resident memory. Total CPU is Pulse process time divided by elapsed time and logical processor count. Main thread is measured separately with GetThreadTimes and divided by elapsed time alone. Both are percentages. One busy monitoring thread can approach 100% on the thread scale while using about 6.25% of total processor time on a 16-thread machine. The thread may move between logical processors. No tick means the corresponding time counter did not advance.
+
+Open **Settings → Execution**. Changes apply immediately to the main monitoring thread. They do not change another application's priority or a system power plan.
+
+| Mode | Scheduling request |
+|---|---|
+| Standard | Normal scheduling by Windows, the default |
+| Below normal | Lower thread priority |
+| Eco | Lower priority plus an EcoQoS request |
+| Prefer low | Windows CPU Sets preference for the lowest available scheduling class |
+| Pinned | Hard thread affinity to the lowest class. A busy target can delay work |
+| Gaming | Lower priority and the same CPU Sets preference as Prefer low |
+
+Pulse reads CPU topology at startup. It uses Windows scheduling classes within the allowed processor mask and skips placement options when ranks are indistinguishable or multiple processor groups are active. A lower rank does not mean a processor is idle. Both logical processors of an SMT core can share the same rank.
+
+### Compare execution modes
+
+Press **Ctrl+B** or open **Settings → Execution → Benchmark**, then choose **Run comparison**. Choose 1, 3 or 5 minutes per mode. Each mode gets two timed runs of half that duration, first in forward order and then in reverse. Each run gets a fresh tray process and a short warmup. The benchmark requests all six history groups every second, independent of live display settings. Each row accumulates across both passes.
+
+- **Low hits** counts samples that started on one of the displayed logical processors. It measures placement at the sampling instant. A full thread residency trace would require tracing context switches.
+- **Poll ms** is the average wall-clock duration of collecting a history sample, including waits. **CPU ms** measures CPU time for the whole test process. **M cycles** is the process cycle count in millions.
+- **Text results** opens the results as a native Windows dialog. Use Ctrl+C there to copy the summary. Switching test types clears the table. The in-app benchmark keeps its results in memory.
+- For a local CSV run `.\verify-benchmark.ps1 -Modes` from PowerShell. Passes = 1 is the first run. Passes = 2 contains both runs combined. Subtract the first row's raw counters to obtain the second run. The controller disables its own history for this script. The benchmark does not measure game frame times or package power savings.
+
 ### Check tray CPU use inside Pulse
 
-Open Settings → Benchmark and choose 1, 3 or 5 minutes per run. Run comparison always tests three cases in order. The first turns history off, the second records CPU and RAM, and the third records the groups chosen in Settings. Both recording runs use the configured recording interval even if the main window has stopped recording. Choose a longer run or repeat the test to check whether small differences persist.
+Open Settings → Benchmark and choose 1, 3 or 5 minutes per run. In History benchmark, Run comparison tests three cases in order, all in Standard mode. The first turns history off, the second records CPU and RAM, and the third records the groups chosen in Settings. Both recording runs use the configured recording interval even if the main window has stopped recording. Choose a longer run or repeat the test to check whether small differences persist.
 
 Pulse creates a temporary copy of its own executable in the tray for each case. The visible controller keeps its own history and preferences. Only the test process counts toward the table. Leave its tray icon alone. Cancel or close the controller to end the test. No files are created by the in-app test.
 
@@ -67,7 +93,7 @@ The earlier .NET source is in previous/. Run previous\build.cmd to create previo
 - Performance shows the last minute of CPU and GPU load, RAM and VRAM. Graphs use a fixed 0–100% scale. Power needs two samples. Click the seconds button to select 1, 2 or 5 seconds. Pause suspends sampling. Minimize stops live updates but allows optional history. Resuming starts fresh graphs.
 - CPU details reads logical processor times and physical core energy while visible. The optional Cores group also records these metrics at the history interval. Each core shows mean thread utilization and watts averaged over the sampling interval. The two logical processors on each 3800X core share hardware. Each has a separate load graph. The temperature displayed above them is the shared CPU Tctl/Tdie reading. The package power includes components outside the cores. No per-thread temperature or power estimates are generated.
 - Tasks shows searchable, sortable process data. RAM % divides working set bytes by total usable physical memory. Shared pages can count toward several processes. I/O includes file, device and network reads and writes. CPU is normalized across logical processors. End task checks the selected process creation time and asks before forcing it to exit. Unsaved work can be lost.
-- Sensor guide explains counters. Pulse impact shows process CPU over about five seconds and current resident memory.
+- Sensor guide explains counters. The footer updates Pulse process and main thread usage over about five seconds and shows current resident memory.
 
 ## Hardware
 

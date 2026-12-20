@@ -26,7 +26,7 @@ static void diskView(HDC dc){
 }
 static void settingsView(HDC dc){
     label(dc,134,85,320,22,white,0,L"Monitoring settings");
-    label(dc,w-385,91,360,14,saveFailed?gold:dim,1,saveFailed?L"Could not save your settings":temporary?L"Temporary settings":L"Preferences saved on this PC");
+    label(dc,617,91,w-642,14,saveFailed?gold:dim,1,saveFailed?L"Could not save your settings":temporary?L"Temporary settings":L"Preferences saved on this PC");
     card(dc,24,128,w-48,115);
     label(dc,44,138,w-90,17,mint,0,L"Live refresh");
     label(dc,170,176,85,15,dim,0,L"seconds");
