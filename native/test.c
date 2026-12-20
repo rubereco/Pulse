@@ -32,11 +32,24 @@ int main(int argc,char **argv){
     BOOL preview=argc==2&&!strcmp(argv[1],"--preview");
     INITCOMMONCONTROLSEX init={sizeof(init),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&init);
     topology();openSensor();
+    CHECK(recording&&hideToTray&&period==5&&mask==ALL_LOG);
+    // Exercise persistence without reading or overwriting the user's settings.
+    WCHAR key[100];swprintf(key,COUNT(key),L"Software\\PulseTest-%lu-%llu",GetCurrentProcessId(),GetTickCount64());
+    settingsKey=key;
+    interval=175;period=10;mask=GPU_LOG|DISK_LOG;recording=hideToTray=FALSE;
+    savePreferences();CHECK(!saveFailed);
+    interval=2000;mask=ALL_LOG;period=5;recording=hideToTray=TRUE;loadPreferences();
+    CHECK(interval==175&&mask==(GPU_LOG|DISK_LOG)&&period==10&&!recording&&!hideToTray);
+    CHECK(RegDeleteKeyW(HKEY_CURRENT_USER,key)==ERROR_SUCCESS);
+    temporary=TRUE;interval=2000;mask=ALL_LOG;period=5;recording=hideToTray=TRUE;
     WNDCLASSW cls={.lpfnWndProc=proc,.hInstance=GetModuleHandle(NULL),.lpszClassName=L"PulseTest"};
     CHECK(RegisterClassW(&cls));
     window=CreateWindowW(cls.lpszClassName,L"Pulse tests",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
         20,20,1056,751,NULL,NULL,cls.hInstance,NULL);
     CHECK(window&&grid&&searchBox);ShowWindow(window,SW_SHOWNOACTIVATE);started=TRUE;
+    updateOptions();showInterval();
+    armHistory();CHECK(samples==1&&point(0)->cores&&point(0)->count>0);
+    command(RECORD);CHECK(!recording);clearHistory();CHECK(!samples);
     changeView(RAM);pump();Sleep(330);sample();
     CHECK(ram.total>0&&ram.available>0&&ram.free+ram.standby==ram.available&&ram.rate>=0);
     CHECK(fabs(ram.active+ram.modified+ram.available-ram.total)<.00001);
@@ -93,19 +106,30 @@ int main(int argc,char **argv){
     printf("Drives %d busy %.2f read %.3f MiB/s write %.3f MiB/s\n",diskCount,maxBusy,totalRead,totalWrite);
     CHECK(view==DISKS&&diskCount>0&&isfinite(maxBusy)&&totalRead>=0);
     if(preview)capture(L"test-disks.bmp");
-    command(HISTORY);command(RECORD);CHECK(recording&&samples==1);
+    command(FREQ2);command(HISTORY);command(RECORD);CHECK(recording&&samples==1);
     Sleep(2100);pump();CHECK(samples==2);
+    CHECK(isfinite(point(1)->cpu)&&isfinite(point(1)->cores[0])&&point(1)->available>0&&point(1)->read>=0);
     command(PAUSE);recordPoint();CHECK(samples==2);
     command(PAUSE);Sleep(2100);pump();CHECK(samples>=4);
     scrollSamples(-2);CHECK(selectedPoint()==samples-3);
-    if(preview)capture(L"test-history.bmp");
+    if(preview){
+        capture(L"test-history.bmp");
+        command(H_CPU);capture(L"test-log-cores.bmp");
+        command(H_RAM);capture(L"test-log-memory.bmp");
+        command(H_DISK);capture(L"test-log-disks.bmp");
+        command(H_SUM);
+    }
     command(LIVE);CHECK(selectedPoint()==samples-1);
-    command(TRAY);ShowWindow(window,SW_MINIMIZE);pump();CHECK(inTray&&!IsWindowVisible(window));
+    ShowWindow(window,SW_MINIMIZE);pump();CHECK(inTray&&!IsWindowVisible(window));
     n=samples;Sleep(2100);pump();CHECK(samples>n);
     restoreTray();pump();CHECK(!inTray&&!IsIconic(window)&&IsWindowVisible(window));
     command(TRAY);command(RECORD);CHECK(!recording);
+    command(LOG_GPU);command(LOG_VRAM);command(LOG_CORE);command(LOG_DISK);command(RECORD);
+    PointSample *last=point(samples-1);
+    CHECK(mask==(CPU_LOG|RAM_LOG)&&!isfinite(last->gpu)&&!last->cores&&!last->drives&&last->ram>0&&!nv.tried);
+    command(RECORD);
     command(CLEAR);CHECK(!samples);
-    for(int i=0;i<3800;i++)pushPoint(1+2.*i);
+    for(int i=0;i<7400;i++)pushPoint(1.+i);
     CHECK(samples==SLOTS&&point(samples-1)->at-point(0)->at==SPAN);
     selectX(52);CHECK(selectedPoint()==0);
     command(CLEAR);command(OVERVIEW);
@@ -118,6 +142,3 @@ int main(int argc,char **argv){
     puts("Passed");
     return 0;
 }
-
-
-

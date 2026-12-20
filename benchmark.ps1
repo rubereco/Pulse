@@ -10,6 +10,9 @@ $results=foreach($mode in $Modes){
     if($mode -eq '10 ms'){$opts.ArgumentList='--ms=10'}
     if($mode -eq 'Minimized recording'){$opts.ArgumentList='--record'}
     if($mode -like 'Minimized*'){$opts.WindowStyle='Minimized'}
+    # Keep historical baselines independent of persistent user settings.
+    $historyFlag=if($mode -eq 'Minimized recording'){'--record'}else{'--no-history'}
+    $opts.ArgumentList=@('--benchmark',$historyFlag)+@($opts.ArgumentList | Where-Object {$_})
     $p=Start-Process @opts
     try {
         Start-Sleep -Seconds 6
@@ -45,7 +48,3 @@ $results=foreach($mode in $Modes){
 }
 $results | Export-Csv "$PSScriptRoot\$OutputName" -NoTypeInformation
 $results | Format-List
-
-
-
-

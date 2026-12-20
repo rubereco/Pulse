@@ -17,15 +17,15 @@ static double seconds(void){
 static uint64_t ticks(FILETIME t){return ((uint64_t)t.dwHighDateTime<<32)|t.dwLowDateTime;}
 typedef struct {uint64_t idle,kernel,user,dpc,interrupt; DWORD count,padding;} Times;
 static Times prior[65];
-static double busy(Times t,int id){
-    Times p=prior[id]; prior[id]=t;
+static double busy(Times t,int id,Times *previous){
+    Times p=previous[id];previous[id]=t;
     uint64_t elapsed=t.kernel+t.user-p.kernel-p.user, idle=t.idle-p.idle;
     return !p.kernel||!elapsed ? NAN : idle>=elapsed?0:100.0*(elapsed-idle)/elapsed;
 }
-static double cpuUsage(void){
+static double cpuUsage(Times *previous){
     FILETIME i,k,u;
     if(!GetSystemTimes(&i,&k,&u))return NAN;
-    return busy((Times){.idle=ticks(i),.kernel=ticks(k),.user=ticks(u)},64);
+    return busy((Times){.idle=ticks(i),.kernel=ticks(k),.user=ticks(u)},64,previous);
 }
 static struct {int first,count;} cores[64];
 static int coreCount,threadCount,logical[64];
@@ -54,7 +54,8 @@ static void topology(void){
 static HANDLE sensor=INVALID_HANDLE_VALUE;
 static const WCHAR *sensorStatus=L"Unsupported CPU";
 static double energyUnit;
-static struct {DWORD energy; double at;} counters[65];
+typedef struct {DWORD energy; double at;} Energy;
+static Energy counters[65];
 typedef enum {UNIT,PACKAGE,CORE,TEMP} Reading;
 static BOOL readSensor(Reading id,DWORD *value){
     static const struct {char fn[32];uint64_t address;} requests[]={
@@ -90,28 +91,28 @@ static double temperature(void){
     double t=(raw>>21)*0.125-((raw&0x80000)||(raw&0x30000)==0x30000?49:0);
     return t>0&&t<125?t:NAN;
 }
-static double power(int i,double now){
+static double power(int i,double now,Energy *energy){
     DWORD val;
     if(!energyUnit||!readSensor(i==64?PACKAGE:CORE,&val))return NAN;
-    double elapsed=now-counters[i].at;
-    DWORD diff=val-counters[i].energy;
-    BOOL valid=counters[i].at>0&&elapsed>=0.25&&elapsed<=90;
-    counters[i].at=now;counters[i].energy=val;
+    double elapsed=now-energy[i].at;
+    DWORD diff=val-energy[i].energy;
+    BOOL valid=energy[i].at>0&&elapsed>=0.25&&elapsed<=90;
+    energy[i].at=now;energy[i].energy=val;
     if(!valid)return NAN;
     double watts=diff*energyUnit/elapsed;
     return watts<1000?watts:NAN;
 }
 static double coreWatts[64];
-static void sampleCores(double *loads,double now,BOOL hardware){
+static void sampleCores(double *loads,double now,BOOL hardware,Times *previous,Energy *energy,double *values){
     Times times[64];ULONG n;
     BOOL ok=NtQuerySystemInformation(8,times,sizeof(times),&n)==0 && n==threadCount*sizeof(Times);
-    for(int j=0;j<threadCount && j<64;j++)loads[j]=ok?busy(times[j],j):NAN;
+    for(int j=0;j<threadCount && j<64;j++)loads[j]=ok?busy(times[j],j,previous):NAN;
     if(!hardware)return;
     for(int i=0;i<coreCount;i++){
-        coreWatts[i]=NAN;
+        values[i]=NAN;
         if(!energyUnit)continue;
         DWORD_PTR prev=SetThreadAffinityMask(GetCurrentThread(),1ull<<logical[cores[i].first]);
-        if(prev){coreWatts[i]=power(i,now);SetThreadAffinityMask(GetCurrentThread(),prev);}
+        if(prev){values[i]=power(i,now,energy);SetThreadAffinityMask(GetCurrentThread(),prev);}
     }
 }
 // Bind NVML only when the overview is first requested.
@@ -119,12 +120,13 @@ typedef struct {unsigned load,mem;} Util;
 typedef struct {uint64_t total,free,used;} Video;
 typedef int (*GetUint)(void*,unsigned*);
 typedef int (*GetIndexed)(void*,unsigned,unsigned*);
-static struct {
+typedef struct {
     BOOL tried; HMODULE dll; void *gpu; int (*shutdown)(void);
     int (*util)(void*,Util*);int (*memory)(void*,Video*);
     GetUint watts,fan; GetIndexed temp,clock;
     WCHAR name[128];double load,used,total,power,tempC,mhz,rpmPct;
-} nv;
+} GpuData;
+static GpuData nv;
 static void initGpu(void){
     nv.tried=TRUE;
     wcscpy(nv.name,L"NVIDIA sensor unavailable");
@@ -145,45 +147,49 @@ static void initGpu(void){
     nv.clock=NV("DeviceGetClockInfo");nv.fan=NV("DeviceGetFanSpeed");
     #undef NV
 }
-static void readGpu(void){
+static void queryGpu(BOOL gpu,BOOL memory,GpuData *result){
     if(!nv.tried)initGpu();
-    nv.load=nv.used=nv.total=nv.power=nv.tempC=nv.mhz=nv.rpmPct=NAN;
+    result->load=result->used=result->total=result->power=result->tempC=result->mhz=result->rpmPct=NAN;
     if(!nv.gpu)return;
     Util u; Video v; unsigned x;
-    if(nv.util&&!nv.util(nv.gpu,&u))nv.load=u.load;
-    if(nv.memory&&!nv.memory(nv.gpu,&v)&&v.total){nv.used=v.used/GIB;nv.total=v.total/GIB;}
-    if(nv.watts&&!nv.watts(nv.gpu,&x))nv.power=x/1000.;
-    if(nv.temp&&!nv.temp(nv.gpu,0,&x))nv.tempC=x;
-    if(nv.clock&&!nv.clock(nv.gpu,0,&x))nv.mhz=x;
-    if(nv.fan&&!nv.fan(nv.gpu,&x))nv.rpmPct=x;
+    if(gpu&&nv.util&&!nv.util(nv.gpu,&u))result->load=u.load;
+    if(memory&&nv.memory&&!nv.memory(nv.gpu,&v)&&v.total){result->used=v.used/GIB;result->total=v.total/GIB;}
+    if(!gpu)return;
+    if(nv.watts&&!nv.watts(nv.gpu,&x))result->power=x/1000.;
+    if(nv.temp&&!nv.temp(nv.gpu,0,&x))result->tempC=x;
+    if(nv.clock&&!nv.clock(nv.gpu,0,&x))result->mhz=x;
+    if(nv.fan&&!nv.fan(nv.gpu,&x))result->rpmPct=x;
 }
-static struct {double total,available,standby,free,modified,active,commit,limit,rate,low;} ram;
+static void readGpu(void){queryGpu(TRUE,TRUE,&nv);}
+typedef struct {double total,available,standby,free,modified,active,commit,limit,rate,low;} MemoryData;
+static MemoryData ram;
 static DWORD previousPages;
 static double pageTime;
-static void memoryDetails(double now){
+static void queryMemory(double now,MemoryData *out,DWORD *last,double *stamp){
     PERFORMANCE_INFORMATION p;
-    ram.total=ram.available=ram.standby=ram.free=ram.modified=ram.active=ram.commit=ram.limit=ram.rate=NAN;
+    out->total=out->available=out->standby=out->free=out->modified=out->active=out->commit=out->limit=out->rate=NAN;
     if(!GetPerformanceInfo(&p,sizeof(p))||!p.PhysicalTotal)return;
     double unit=p.PageSize/GIB;
-    ram.total=p.PhysicalTotal*unit;ram.available=p.PhysicalAvailable*unit;
-    ram.commit=p.CommitTotal*unit;ram.limit=p.CommitLimit*unit;
+    out->total=p.PhysicalTotal*unit;out->available=p.PhysicalAvailable*unit;
+    out->commit=p.CommitTotal*unit;out->limit=p.CommitLimit*unit;
     // SYSTEM_MEMORY_LIST_INFORMATION, including all eight standby priorities.
     uint64_t list[22]; ULONG n;
     if(!NtQuerySystemInformation(80,list,sizeof(list),&n)&&n>=104){
         double standby=0;
         for(int i=5;i<=12;i++)standby+=list[i]*unit;
         double freePages=(list[0]+list[1])*unit,modified=(list[2]+list[3])*unit;
-        if(standby+freePages+modified<=ram.total){
-            ram.free=freePages;ram.modified=modified;ram.standby=standby;
-            ram.available=standby+freePages;ram.active=ram.total-ram.available-modified;
+        if(standby+freePages+modified<=out->total){
+            out->free=freePages;out->modified=modified;out->standby=standby;
+            out->available=standby+freePages;out->active=out->total-out->available-modified;
         }
     }
     DWORD perf[128]; // SYSTEM_PERFORMANCE_INFORMATION.PageReadCount
     if(!NtQuerySystemInformation(2,perf,sizeof(perf),&n)&&n>=84){
-        if(pageTime&&now>pageTime)ram.rate=(perf[20]-previousPages)/(now-pageTime);
-        previousPages=perf[20];pageTime=now;
-    }else pageTime=0;
+        if((*stamp)&&now>(*stamp))out->rate=(perf[20]-(*last))/(now-(*stamp));
+        (*last)=perf[20];(*stamp)=now;
+    }else (*stamp)=0;
 }
+static void memoryDetails(double now){queryMemory(now,&ram,&previousPages,&pageTime);}
 static double ownCpu=NAN,ownRam,impactTime;
 static uint64_t ownTicks;
 static void measureSelf(double now){
@@ -203,6 +209,3 @@ static void releaseGpu(void){
     // Keep the last display values when minimized while paused.
     nv.dll=NULL;nv.shutdown=NULL;nv.gpu=NULL;nv.tried=FALSE;
 }
-
-
-

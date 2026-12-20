@@ -2,6 +2,12 @@ using System;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class BenchWindows {
+    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr w,uint m,IntPtr wp,IntPtr lp,uint flags,uint timeout,out IntPtr value);
+    public static long Counter(IntPtr hwnd,uint number){
+        IntPtr value;
+        if(SendMessageTimeout(hwnd,0x8000+number,IntPtr.Zero,IntPtr.Zero,2,2000,out value)==IntPtr.Zero)throw new TimeoutException();
+        return value.ToInt64();
+    }
     delegate bool Callback(IntPtr h,IntPtr l);
     [DllImport("user32")] static extern bool EnumWindows(Callback callback,IntPtr l);
     [DllImport("user32")] static extern bool EnumChildWindows(IntPtr parent,Callback callback,IntPtr l);

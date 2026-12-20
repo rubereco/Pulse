@@ -13,11 +13,12 @@ static Drive drives[DISK_LIMIT];
 static int diskCount;
 static double totalRead,totalWrite,maxBusy,diskStamp;
 static BOOL scanned;
+static unsigned scanVersion;
 static HANDLE openDevice(const WCHAR *path){
     return CreateFileW(path,0,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,0,NULL);
 }
 static void scanDrives(void){
-    diskCount=0;diskStamp=0;scanned=TRUE;
+    diskCount=0;diskStamp=0;scanned=TRUE;scanVersion++;
     memset(drives,0,sizeof(drives));
     for(int id=0;id<DISK_LIMIT;id++){
         Drive *d=drives+diskCount;
@@ -51,18 +52,12 @@ static void scanDrives(void){
         CloseHandle(dev);
     }
 }
-static void readDrives(double now){
-    if(!scanned)scanDrives();
-    if(diskStamp && now-diskStamp<.24)return;
-    diskStamp=now;
-    double rd=0,wr=0,peak=0;BOOL any=FALSE;
-    for(int i=0;i<diskCount;i++){
-        Drive *d=drives+i;
+static void sampleDrive(Drive *d){
         d->busy=d->read=d->write=NAN;
         HANDLE dev=openDevice(d->path);DISK_PERFORMANCE p;DWORD bytes;
         d->valid=dev!=INVALID_HANDLE_VALUE&&DeviceIoControl(dev,IOCTL_DISK_PERFORMANCE,NULL,0,&p,sizeof(p),&bytes,NULL)&&bytes>=sizeof(p);
         if(dev!=INVALID_HANDLE_VALUE)CloseHandle(dev);
-        if(!d->valid){d->ready=FALSE;continue;}
+        if(!d->valid){d->ready=FALSE;return;}
         d->queue=p.QueueDepth;
         DISK_PERFORMANCE *a=&d->prior;
         double dt=(double)(p.QueryTime.QuadPart-a->QueryTime.QuadPart);
@@ -70,9 +65,20 @@ static void readDrives(double now){
             d->busy=fmax(0,fmin(100,100*(1-(p.IdleTime.QuadPart-a->IdleTime.QuadPart)/dt)));
             d->read=(p.BytesRead.QuadPart-a->BytesRead.QuadPart)*1e7/dt/MIB;
             d->write=(p.BytesWritten.QuadPart-a->BytesWritten.QuadPart)*1e7/dt/MIB;
-            rd+=d->read;wr+=d->write;peak=fmax(peak,d->busy);any=TRUE;
         }
         d->prior=p;d->ready=TRUE;
+}
+static void readDrives(double now){
+    if(!scanned)scanDrives();
+    if(diskStamp && now-diskStamp<.24)return;
+    diskStamp=now;
+    double rd=0,wr=0,peak=0;BOOL any=FALSE;
+    for(int i=0;i<diskCount;i++){
+        Drive *d=drives+i;
+        sampleDrive(d);
+        if(isfinite(d->busy)){
+            rd+=d->read;wr+=d->write;peak=fmax(peak,d->busy);any=TRUE;
+        }
     }
     totalRead=any?rd:NAN;totalWrite=any?wr:NAN;maxBusy=any?peak:NAN;
 }

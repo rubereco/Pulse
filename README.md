@@ -8,13 +8,37 @@ Git tracks the source, tests, build and benchmark scripts, icon and signed AMD m
 
 ## Refresh, tray and history
 
-- Open Settings or click the current interval. Type a value in seconds from 0.01 to 60 with up to three decimal places, for example 0.1, 0.05 or 0,025. Press Enter or Apply. The 1, 2 and 5 second buttons are shortcuts. Settings apply to this session. The default is two seconds.
+- Open Settings or click the current interval. Type a value in seconds from 0.01 to 60 with up to three decimal places, for example 0.1, 0.05 or 0,025. Press Enter or Apply. The 1, 2 and 5 second buttons are shortcuts. The default is two seconds. Apply saves the interval for future launches.
 - CPU load uses the requested interval. Very fast sampling increases work, especially on Tasks. Windows scheduling and CPU time accounting limit effective precision. Graphs coalesce points at high rates. Live temperature, power, GPU and disk polling are throttled to around four reads per second at most. Hardware can update more slowly.
 - In Performance, use Details on CPU, RAM or Disks. Disk activity is the busiest physical drive, alongside combined read and write throughput. The details page shows individual disks, drive letters where available, model, capacity, active time, queue depth and transfer rates. Rescan refreshes the device list. The reader probes physical disk indices 0 through 31. A dash means the counter is unavailable or needs a second reading.
-- In History choose Start recording. A rolling two-hour buffer samples every two seconds across views, including when minimized. Recording starts off. It keeps GPU monitoring active. Pause suspends both live and recorded samples. Stop recording retains readings until Clear or exit.
-- Drag along the temperature chart to inspect a time. Scroll for 30-second steps at the nominal recording rate. Shift + scroll or the left and right arrow keys step by one sample. Latest follows the newest reading. The lower panel reports the selected CPU and GPU load, power, memory and disk rates. Gaps indicate missing samples.
-- Settings → Minimize to tray hides the window on minimize. Left-click the Pulse icon in the Windows notification area to restore or right-click for Open and Exit. Windows controls the icon location and overflow menu. The close button always exits. Pulse writes no monitoring data or settings to a file. The buffer is cleared at exit.
-- Optional startup flags include --ms=100 for 0.1 seconds, --disks to open the disk view and --record to start session history. For example, run `.\Pulse.exe --ms=100 --record`.
+- History starts automatically by default. Pulse records a sample every five seconds, independently of live refresh. Choose 1, 2, 5, 10 or 30 seconds in Settings. Stop recording disables automatic recording until you turn it back on. Pause is temporary and suspends live updates and recording. Stopping keeps previous samples until you clear history or exit.
+- Minimize to tray is on by default. The minimize button hides Pulse in the Windows notification area. Click its icon to restore or right-click for Open and Exit. Windows controls overflow icon placement. Close and Exit both discard history.
+- Pulse remembers only five preferences under `HKEY_CURRENT_USER\Software\PulseMonitor` in the PreferencesV1 value. These are live refresh, recording interval, enabled groups, recording on/off and minimize to tray. Changes to toggles and preset buttons save immediately. No monitoring samples are uploaded, saved in the registry or written to a log.
+- The rolling two-hour buffer is held in process memory. To rewind, open History, drag the chart, or scroll about 30 seconds at a time. Shift + scroll or the left and right arrow keys step by one sample. Latest returns to live tracking. Switch detail tabs to inspect the same timestamp. Clear removes all points and starts a fresh buffer if still recording.
+- Use `--ms=100` for 0.1 seconds, `--disks` for the disk view, or `--history-seconds=5` for the recording interval. Other flags include `--record`, `--no-history`, `--light` (CPU and RAM only), and `--no-tray`. Benchmark mode ignores and never saves user preferences.
+
+### Recording groups
+
+| Setting | History data |
+|---|---|
+| CPU | Average utilization, package temperature and average package watts |
+| Cores | Logical processor loads and watts for each physical core |
+| GPU | Driver utilization, temperature, watts, graphics clock and fan speed |
+| VRAM | Dedicated video memory in use |
+| RAM | Used, available, standby, modified and free memory, commit, limit and page-ins per second |
+| Disks | Read and write rates, busy time and queue depth for each physical disk |
+
+CPU load, energy-based watts, page-ins and disk throughput use differences between consecutive samples. Instantaneous readings such as temperature can miss a spike between samples. Dashes indicate missing or disabled data or a counter waiting for a second reading. Changing the interval or selection resets rate counters without erasing earlier points. Disk numbers reflect the Windows disk IDs at capture time.
+
+These switches control history only. An open live view still reads the metrics it displays. While minimized, live updates stop altogether. Disable both GPU and VRAM to avoid background NVIDIA calls, and disable Cores to skip per-core polling. For the lowest overhead, stop recording before minimizing.
+
+### Compare live refresh and recording overhead
+
+    .\benchmark-history.ps1 -Seconds 20
+
+The script runs separate instances with temporary options. It measures the overview at different refresh rates and the tray at different recording intervals. It checks the window state and counts actual live updates and history samples. Four seconds of warmup precede each run. Each row records the executable hash, duration, total process CPU time and average working set. Results go to a local, ignored benchmark-history CSV. No history samples are exported.
+
+Machine CPU (%) = 100 × process CPU milliseconds ÷ elapsed milliseconds ÷ logical processor count. The working set includes shared resident pages. Short runs have limited CPU timer resolution. A displayed zero can mean too little work to register. Use a longer run for small differences. The script measures Pulse itself, excluding unrelated driver work and game frame time.
 
 ### Reproduce the refresh benchmark
 
@@ -24,12 +48,12 @@ These are short desktop measurements with separate launches and six seconds of w
 
 ## Native build
 
-The earlier .NET source is in previous/. Run previous\build.cmd to create previous\Pulse.exe. Its build scripts reference the same signed module under vendor/. The new executable uses a reusable chart buffer and two process snapshots. With recording off, only the active view polls its sensors. Switching views starts new graphs. With recording off, leaving Performance shuts down the NVML session and releases the application reference to the library. NVIDIA components may remain resident until exit. Minimizing also releases the chart drawing surface and suspends periodic work. No working-set trimming is used.
+The earlier .NET source is in previous/. Run previous\build.cmd to create previous\Pulse.exe. Its build scripts reference the same signed module under vendor/. The new executable uses a reusable chart buffer and two process snapshots. With recording off, only the active view polls its sensors. Switching views starts new graphs. With recording off, leaving Performance shuts down the NVML session and releases the application reference to the library. NVIDIA components may remain resident until exit. Minimizing releases the chart drawing surface and suspends live work. No working-set trimming is used.
 
 ## Monitoring
 
 - Performance shows the last minute of CPU and GPU load, RAM and VRAM. Graphs use a fixed 0–100% scale. Power needs two samples. Click the seconds button to select 1, 2 or 5 seconds. Pause suspends sampling. Minimize stops live updates but allows optional history. Resuming starts fresh graphs.
-- CPU details reads logical processor times and physical core energy only while visible. Each core shows mean thread utilization and watts averaged over the sampling interval. The two logical processors on each 3800X core share hardware. Each has a separate load graph. The temperature displayed above them is the shared CPU Tctl/Tdie reading. The package power includes components outside the cores. No per-thread temperature or power estimates are generated.
+- CPU details reads logical processor times and physical core energy while visible. The optional Cores group also records these metrics at the history interval. Each core shows mean thread utilization and watts averaged over the sampling interval. The two logical processors on each 3800X core share hardware. Each has a separate load graph. The temperature displayed above them is the shared CPU Tctl/Tdie reading. The package power includes components outside the cores. No per-thread temperature or power estimates are generated.
 - Tasks shows searchable, sortable process data. RAM % divides working set bytes by total usable physical memory. Shared pages can count toward several processes. I/O includes file, device and network reads and writes. CPU is normalized across logical processors. End task checks the selected process creation time and asks before forcing it to exit. Unsaved work can be lost.
 - Sensor guide explains counters. Pulse impact shows process CPU over about five seconds and current resident memory.
 
@@ -58,7 +82,7 @@ Machine CPU is process CPU time divided by wall time and logical processor count
 
 ## RAM details
 
-Open Performance and click RAM details, or launch Pulse.exe --ram. The extra counters are read only in this view. Switching away clears its history, and pausing or minimizing stops sampling. Use History to review RAM usage during games. The detailed standby breakdown is available only in the live RAM view.
+Open Performance and click RAM details, or launch Pulse.exe --ram. This view keeps a minute of live data. With the RAM group enabled, History also stores the detailed memory breakdown while minimized. The History memory panel is independent of the live graph.
 
 The composition bar partitions usable physical memory. In use is the remainder after subtracting modified, standby, and free or zeroed pages. Modified pages hold changes awaiting writeback. Standby holds cached data that Windows can reuse. Free includes zeroed pages. The overview includes modified pages in its usage figure.
 

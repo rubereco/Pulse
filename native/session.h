@@ -1,22 +1,34 @@
 #pragma once
 #include <shellapi.h>
-// Fixed two-hour ring. No file, registry or preferences store.
-#define SLOTS 3601
+// One slot per second at the fastest recording rate. Only occupied slots
+// allocate optional core and physical drive data.
 #define SPAN 7200
+#define SLOTS (SPAN+1)
+typedef struct {float busy,read,write,queue;int id;} DiskReading;
 typedef struct {
     double at;
     SYSTEMTIME time;
-    float cpu,gpu,temp,gtemp,power,gpower,ram,vram,read,write,busy;
+    int groups,cadence,count;
+    BOOL gap;
+    float cpu,gpu,temp,gtemp,power,gpower,ram,vram,read,write,busy,clock,fan;
+    float available,standby,modified,free,commit,limit,rate;
+    float *cores;
+    DiskReading *drives;
 } PointSample;
 static PointSample session[SLOTS];
-static int oldest,samples;
+static int oldest,samples,detailPage,detailMode;
 static double cursor,sessionAt;
-static uint64_t sessionIdle,sessionTicks;
-static DWORD sessionEnergy;
-static BOOL sessionHasEnergy,recording,hideToTray,inTray;
+static BOOL recording=TRUE,hideToTray=TRUE,inTray;
+#include "preferences.h"
 static HWND intervalEdit;
 static UINT trayRestart;
 static NOTIFYICONDATAW tray;
+static Times recordedTimes[65];
+static Energy recordedEnergy[65];
+static Drive recordedDrives[DISK_LIMIT];
+static unsigned recordedVersion;
+static DWORD recordedPages;
+static double recordedPageTime;
 #define TRAY_EVENT (WM_APP+2)
 static PointSample *point(int i){return session+(oldest+i)%SLOTS;}
 static int selectedPoint(void){
@@ -28,47 +40,80 @@ static int selectedPoint(void){
     }
     return a>0&&cursor-point(a-1)->at<point(a)->at-cursor?a-1:a;
 }
+static void disposePoint(PointSample *s){
+    free(s->cores);free(s->drives);
+    *s=(PointSample){0};
+}
 static PointSample *pushPoint(double now){
     while(samples && (samples==SLOTS||now-point(0)->at>SPAN)){
-        oldest=(oldest+1)%SLOTS;samples--;
+        disposePoint(point(0));oldest=(oldest+1)%SLOTS;samples--;
     }
     PointSample *s=point(samples++);
     s->at=now;GetLocalTime(&s->time);
+    s->groups=mask;s->cadence=period;
+    s->cpu=s->gpu=s->temp=s->gtemp=s->power=s->gpower=s->ram=s->vram=NAN;
+    s->read=s->write=s->busy=s->clock=s->fan=NAN;
+    s->available=s->standby=s->modified=s->free=s->commit=s->limit=s->rate=NAN;
     return s;
+}
+static void resetHistoryCounters(void){
+    sessionAt=0;recordedVersion=0;recordedPageTime=0;
+    memset(recordedTimes,0,sizeof(recordedTimes));
+    memset(recordedEnergy,0,sizeof(recordedEnergy));
+}
+static void recordDrives(PointSample *s){
+    if(!scanned)scanDrives();
+    if(recordedVersion!=scanVersion){
+        memcpy(recordedDrives,drives,sizeof(drives));recordedVersion=scanVersion;
+        for(int i=0;i<diskCount;i++)recordedDrives[i].ready=FALSE;
+    }
+    if(!diskCount)return;
+    s->drives=calloc(diskCount,sizeof(*s->drives));
+    if(!s->drives)return;
+    s->count=diskCount;
+    for(int i=0;i<diskCount;i++){
+        Drive *d=recordedDrives+i;sampleDrive(d);
+        s->drives[i]=(DiskReading){d->busy,d->read,d->write,d->valid?d->queue:NAN,d->id};
+        if(!isfinite(d->busy))continue;
+        if(!isfinite(s->busy))s->read=s->write=s->busy=0;
+        s->read+=d->read;s->write+=d->write;s->busy=fmax(s->busy,d->busy);
+    }
 }
 static void recordPoint(void){
     if(!recording||paused)return;
     double now=seconds();
-    if(sessionAt&&now-sessionAt<1.8)return;
-    PointSample *s=pushPoint(now);
-    double dt=now-sessionAt;
-    s->cpu=s->power=s->ram=NAN;
-    FILETIME i,k,u;
-    if(GetSystemTimes(&i,&k,&u)){
-        uint64_t total=ticks(k)+ticks(u),idle=ticks(i);
-        if(sessionAt && sessionTicks && total>sessionTicks && dt<6)
-            s->cpu=(float)fmax(0,100.*(1.-(double)(idle-sessionIdle)/(total-sessionTicks)));
-        sessionTicks=total;sessionIdle=idle;
-    }else sessionTicks=0;
-    DWORD energy;
-    if(energyUnit&&readSensor(PACKAGE,&energy)){
-        if(sessionAt&&dt<6&&sessionHasEnergy){
-            double value=(energy-sessionEnergy)*energyUnit/dt;
-            if(value<1000)s->power=(float)value;
+    if(sessionAt&&now-sessionAt<period*.9)return;
+    if(sessionAt&&now-sessionAt>period*2.5)resetHistoryCounters();
+    PointSample *s=pushPoint(now);s->gap=!sessionAt;
+    if(mask&CPU_LOG){
+        s->cpu=cpuUsage(recordedTimes);s->temp=temperature();
+        s->power=power(64,now,recordedEnergy);
+    }
+    if((mask&CORE_LOG)&&coreCount){
+        double loads[64],powers[64];
+        sampleCores(loads,now,TRUE,recordedTimes,recordedEnergy,powers);
+        s->cores=malloc((threadCount+coreCount)*sizeof(float));
+        if(s->cores){
+            for(int j=0;j<threadCount;j++)s->cores[j]=loads[j];
+            for(int i=0;i<coreCount;i++)s->cores[threadCount+i]=powers[i];
         }
-        sessionEnergy=energy;sessionHasEnergy=TRUE;
-    }else sessionHasEnergy=FALSE;
-    s->temp=(float)temperature();
-    MEMORYSTATUSEX m={.dwLength=sizeof(m)};
-    if(GlobalMemoryStatusEx(&m))s->ram=(float)((m.ullTotalPhys-m.ullAvailPhys)/GIB);
-    readGpu();readDrives(now);
-    s->gpu=(float)nv.load;s->gtemp=(float)nv.tempC;s->gpower=(float)nv.power;
-    s->vram=(float)nv.used;s->read=(float)totalRead;s->write=(float)totalWrite;s->busy=(float)maxBusy;
+    }
+    if(mask&RAM_LOG){
+        MemoryData m={0};queryMemory(now,&m,&recordedPages,&recordedPageTime);
+        s->ram=m.total-m.available;s->available=m.available;s->standby=m.standby;
+        s->modified=m.modified;s->free=m.free;s->commit=m.commit;s->limit=m.limit;s->rate=m.rate;
+    }
+    if(mask&(GPU_LOG|VRAM_LOG)){
+        GpuData g={0};queryGpu(mask&GPU_LOG,mask&VRAM_LOG,&g);
+        s->gpu=g.load;s->gtemp=g.tempC;s->gpower=g.power;s->vram=g.used;
+        s->clock=g.mhz;s->fan=g.rpmPct;
+    }
+    if(mask&DISK_LOG)recordDrives(s);
     sessionAt=now;
 }
 static void clearHistory(void){
-    SecureZeroMemory(session,sizeof(session));
-    oldest=samples=0;sessionAt=cursor=0;
+    for(int i=0;i<samples;i++)disposePoint(point(i));
+    oldest=samples=detailPage=0;cursor=0;resetHistoryCounters();
 }
 static BOOL addTray(void){
     tray=(NOTIFYICONDATAW){.cbSize=sizeof(tray),.hWnd=window,.uID=1,
