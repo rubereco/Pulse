@@ -21,6 +21,13 @@ static void resetHistoryCounters(void){
 static int captureInterval(void){
     return inTray||IsIconic(window)?period*1000:interval;
 }
+// The interval spanning a timer switch began on the old cadence. Compare
+// against both ends so a normal tray interval is not treated as a suspension.
+static BOOL historyInterrupted(double now,int ms){
+    if(!sessionAt||!(samples+pending))return FALSE;
+    int previous=point(samples+pending-1)->cadence;
+    return now-sessionAt>2.5*max(previous,ms)/1000.;
+}
 static int driveKey(Drive *d){
     for(int i=0;i<labelCount;i++){
         DriveLabel *l=&driveLabels[i];
@@ -45,7 +52,7 @@ static void recordDrives(PointSample *s,double now){
 static void capturePoint(double now,int live,const double *loads){
     if(!recording||paused)return;
     int ms=captureInterval();
-    if(sessionAt&&now-sessionAt>ms*.0025)resetHistoryCounters();
+    if(historyInterrupted(now,ms))resetHistoryCounters();
     if((mask&DISK_LOG)&&!scanned)scanDrives();
     PointSample *s=pushPoint(now);
     if(!s){budgetReached=TRUE;return;}

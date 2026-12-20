@@ -41,9 +41,12 @@ static void resetSamples(void){
     memset(counters,0,sizeof(counters));memset(prior,0,sizeof(prior));
     cpu=temp=watts=NAN;
 }
+static BOOL liveView(void){
+    return view!=HISTORY&&view!=SETTINGS&&view!=EXEC_PAGE&&view!=BENCH;
+}
 static void sampleLive(BOOL capture){
     if(!started||paused||inTray||IsIconic(window))return;
-    if(view==HISTORY||view==SETTINGS||view==EXEC_PAGE||view==BENCH){measureSelf(seconds());return;}
+    if(!liveView()){measureSelf(seconds());return;}
     double now=seconds();
     liveSamples++;
     measureSelf(now);
@@ -357,12 +360,42 @@ static void layout(void){
     MoveWindow(grid,24,128,w-48,max(60,h-218),TRUE);
     ListView_SetColumnWidth(grid,0,max(170,w-680));
 }
-static void arm(void){
-    KillTimer(window,1);KillTimer(window,2);
+static UINT_PTR firstTick;
+static void armAfter(int delay){
+    KillTimer(window,1);KillTimer(window,2);firstTick=0;
     if(!started||paused)return;
-    if(!IsIconic(window)&&!inTray&&view!=SETTINGS&&view!=EXEC_PAGE&&view!=BENCH&&view!=HISTORY)
-        SetTimer(window,1,interval,NULL);
-    else if(recording)SetTimer(window,2,captureInterval(),NULL);
+    UINT_PTR id=!IsIconic(window)&&!inTray&&liveView()?1:2;
+    if(id==2&&!recording)return;
+    int ms=captureInterval();
+    if(delay>0&&delay<ms){firstTick=id;ms=delay;}
+    SetTimer(window,id,ms,NULL);
+}
+static void arm(void){armAfter(0);}
+static void restoreMonitoring(void){
+    resetSamples();impactTime=0;ownCpu=ownThread=NAN;
+    if(!recording||!sessionAt){sample();arm();return;}
+
+    // Resume from the last real sample, without generating catch-up points.
+    double now=seconds(),deadline=sessionAt+interval/1000.;
+    BOOL due=now>=deadline;
+    if(liveView()){
+        // Repaint immediately even for long refresh times. Keep the tray
+        // baselines for the next recorded delta, independent of this repaint.
+        if(!due)sample();
+        if(!historyInterrupted(now,interval)){
+            memcpy(prior,recordedTimes,sizeof(prior));
+            memcpy(counters,recordedEnergy,sizeof(counters));
+            previousPages=recordedPages;pageTime=recordedPageTime;
+            if(interval>=250)lastSensors=0;
+        }
+        if(due)sampleLive(TRUE);
+    }else{
+        measureSelf(now);
+        if(due)recordPoint();
+    }
+    if(pending)publishBatch(seconds());
+    int remaining=(int)ceil((deadline-seconds())*1000.);
+    armAfter(due?0:max(1,remaining));
 }
 static void armHistory(void){
     if(pending)publishBatch(seconds());
@@ -616,7 +649,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             arm();
         }else{
             w=LOWORD(lp);h=HIWORD(lp);layout();
-            if(minimized&&started&&!paused){lastHardware=0;resetSamples();impactTime=0;ownCpu=ownThread=NAN;sample();arm();}
+            if(minimized&&started&&!paused)restoreMonitoring();
             minimized=FALSE;InvalidateRect(hwnd,NULL,FALSE);
         }
         return 0;
@@ -624,6 +657,8 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_PAINT:paint(hwnd);return 0;
     case WM_TIMER:
         if(wp==3){benchTick();if(view==BENCH&&!inTray)InvalidateRect(hwnd,NULL,FALSE);return 0;}
+        // Only the first tick after an early restore has a shortened delay.
+        if(firstTick&&wp==firstTick)arm();
         if(wp==1)sampleLive(TRUE);
         if(wp==2&&recording&&!paused){
             double previousBatch=batchAt;recordPoint();

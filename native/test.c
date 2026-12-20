@@ -235,6 +235,56 @@ int main(int argc,char **argv){
     ShowWindow(window,SW_MINIMIZE);pump();CHECK(inTray&&!IsWindowVisible(window));
     n=samples;Sleep(2100);pump();CHECK(samples>n);
     restoreTray();pump();CHECK(!inTray&&!IsIconic(window)&&IsWindowVisible(window));
+    // Restore late in a tray interval, just as a 400 ms History view would.
+    interval=400;period=1;batchSeconds=5;showInterval();armHistory();
+    for(int pass=0;pass<2;pass++){
+        ShowWindow(window,SW_MINIMIZE);pump();CHECK(inTray);
+        Sleep(1050);pump();
+        int last=samples+pending-1;
+        CHECK(point(last)->cadence==1000);
+        Sleep(770);restoreTray();pump();
+        Sleep(440);pump();
+        CHECK(samples+pending>last+1);
+        PointSample *next=point(last+1);
+        printf("Restore %d: %.3f s to first reading, gap %d, CPU %.2f%%, W %.2f\n",
+            pass+1,next->at-point(last)->at,next->gap,next->cpu,next->power);
+        CHECK(!next->gap&&isfinite(next->cpu)&&isfinite(next->cores[0]));
+        CHECK(next->at-point(last)->at<1.1);
+        CHECK(!energyUnit||isfinite(next->power));
+    }
+    // An early return keeps the pending reading and the original deadline.
+    ShowWindow(window,SW_MINIMIZE);pump();Sleep(1050);pump();
+    int trayEnd=samples+pending;
+    double trayTime=sessionAt;
+    Sleep(180);restoreTray();pump();
+    CHECK(samples==trayEnd&&!pending&&firstTick==2);
+    double until=seconds()+.7;
+    while(sessionAt==trayTime&&seconds()<until){Sleep(5);pump();}
+    printf("Early restore interval %.3f s, first timer %llu\n",sessionAt-trayTime,(unsigned long long)firstTick);
+    CHECK(sessionAt>trayTime&&sessionAt-trayTime<.55&&!firstTick);
+    CHECK(!point(trayEnd)->gap);
+    // A valid 2 s tray interval can exceed the entire 400 ms view's gap threshold.
+    period=2;
+    ShowWindow(window,SW_MINIMIZE);pump();Sleep(2100);pump();
+    trayTime=sessionAt;CHECK(point(samples+pending-1)->cadence==2000);
+    Sleep(1300);restoreTray();pump();
+    PointSample *returned=point(samples-1);
+    printf("Slow tray to 400 ms: %.3f s, gap %d\n",returned->at-trayTime,returned->gap);
+    CHECK(returned->at-trayTime>1.0&&!returned->gap&&isfinite(returned->cpu));
+    CHECK(!energyUnit||(chartCount>=2&&charts[0].bins[charts[0].width].state==2));
+    CHECK(!nv.gpu||charts[1].bins[charts[1].width].state==2);
+    period=1;
+    // Pause and a genuinely late timer must still break the trace.
+    CHECK(historyInterrupted(sessionAt+1.5,interval));
+    command(PAUSE);command(PAUSE);
+    CHECK(point(samples-1)->gap);
+    // Live view uses the same tray counters for its first displayed reading.
+    command(OVERVIEW);ShowWindow(window,SW_MINIMIZE);pump();
+    Sleep(1050);pump();Sleep(650);restoreTray();pump();
+    CHECK(!point(samples-1)->gap&&isfinite(point(samples-1)->cpu));
+    CHECK(!energyUnit||isfinite(point(samples-1)->power));
+    command(HISTORY);
+    interval=2000;period=2;batchSeconds=1;
     command(TRAY);command(RECORD);CHECK(!recording);
     command(LOG_GPU);command(LOG_VRAM);command(LOG_CORE);command(LOG_DISK);command(RECORD);
     PointSample *last=point(samples-1);
