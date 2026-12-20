@@ -31,7 +31,19 @@ static void capture(const WCHAR *name){
 int main(int argc,char **argv){
     BOOL preview=argc==2&&!strcmp(argv[1],"--preview");
     INITCOMMONCONTROLSEX init={sizeof(init),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&init);
-    topology();openSensor();
+    topology();
+    CHECK(fabs(percentCpu(1000,1,16)-6.25)<1e-8);
+    CHECK(!wcscmp(cpuText(0),L"No tick")&&!wcscmp(cpuText(.00001),L"<0.0001%"));
+    // Positive control before loading the sensor libraries or creating the UI.
+    ProcessReading a,b;
+    CHECK(readProcess(GetCurrentProcess(),&a));
+    while(seconds()-a.at<1.0)YieldProcessor();
+    CHECK(readProcess(GetCurrentProcess(),&b));
+    double measured=(b.time-a.time)/10000.;
+    printf("Single busy thread: %.3f ms CPU over %.3f s, %llu cycles, %.4f%% machine (nominal %.4f%%)\n",
+        measured,b.at-a.at,b.cycles-a.cycles,percentCpu(measured,b.at-a.at,threadCount),100./threadCount);
+    CHECK(measured>0&&measured<1100*(b.at-a.at)&&b.cycles>a.cycles);
+    openSensor();
     CHECK(recording&&hideToTray&&period==5&&mask==ALL_LOG);
     // Exercise persistence without reading or overwriting the user's settings.
     WCHAR key[100];swprintf(key,COUNT(key),L"Software\\PulseTest-%lu-%llu",GetCurrentProcessId(),GetTickCount64());
@@ -48,6 +60,13 @@ int main(int argc,char **argv){
         20,20,1056,751,NULL,NULL,cls.hInstance,NULL);
     CHECK(window&&grid&&searchBox);ShowWindow(window,SW_SHOWNOACTIVATE);started=TRUE;
     updateOptions();showInterval();
+    command(SETTINGS);command(BENCH);pump();
+    CHECK(view==BENCH&&IsWindowVisible(buttons[RUN_TEST]));
+    command(MID_TEST);CHECK(bench.duration==180);
+    command(LONG_TEST);CHECK(bench.duration==300);
+    command(SHORT_TEST);CHECK(bench.duration==60);
+    command(RETURN_VIEW);CHECK(view==SETTINGS);
+    command(RETURN_VIEW);CHECK(view==OVERVIEW);
     armHistory();CHECK(samples==1&&point(0)->cores&&point(0)->count>0);
     command(RECORD);CHECK(!recording);clearHistory();CHECK(!samples);
     changeView(RAM);pump();Sleep(330);sample();

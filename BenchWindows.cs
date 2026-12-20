@@ -8,6 +8,12 @@ public static class BenchWindows {
         if(SendMessageTimeout(hwnd,0x8000+number,IntPtr.Zero,IntPtr.Zero,2,2000,out value)==IntPtr.Zero)throw new TimeoutException();
         return value.ToInt64();
     }
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool QueryProcessCycleTime(IntPtr p,out ulong value);
+    public static ulong Cycles(IntPtr p){
+        ulong v;
+        if(!QueryProcessCycleTime(p,out v))throw new System.ComponentModel.Win32Exception();
+        return v;
+    }
     delegate bool Callback(IntPtr h,IntPtr l);
     [DllImport("user32")] static extern bool EnumWindows(Callback callback,IntPtr l);
     [DllImport("user32")] static extern bool EnumChildWindows(IntPtr parent,Callback callback,IntPtr l);

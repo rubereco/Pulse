@@ -43,6 +43,7 @@ foreach($case in $cases){
         $live=[BenchWindows]::Counter($hwnd,11)
         $proc.Refresh()
         $cpu=$proc.TotalProcessorTime.TotalMilliseconds
+        $startCycles=[BenchWindows]::Cycles($proc.Handle)
         $clock=[Diagnostics.Stopwatch]::StartNew()
         $ram=for($i=0;$i -lt $Seconds;$i++){
             Start-Sleep -Seconds 1
@@ -51,6 +52,7 @@ foreach($case in $cases){
             $proc.WorkingSet64/1MB
         }
         $used=$proc.TotalProcessorTime.TotalMilliseconds-$cpu
+        $cycles=[BenchWindows]::Cycles($proc.Handle)-$startCycles
         $elapsed=$clock.Elapsed.TotalMilliseconds
         $writes=[BenchWindows]::Counter($hwnd,10)-$first
         $updates=[BenchWindows]::Counter($hwnd,11)-$live
@@ -65,12 +67,15 @@ foreach($case in $cases){
             Seconds=[math]::Round($elapsed/1000,3)
             LogicalCPUs=$logical
             CpuMs=$used
-            MachinePercent=[math]::Round(100*$used/$elapsed/$logical,4)
+            Cycles=$cycles
+            CpuStatus=if($used){'Measured'}else{'No tick'}
+            MachinePercent=if($used){[math]::Round(100*$used/$elapsed/$logical,6)}
             AvgResidentMiB=[math]::Round(($ram|Measure-Object -Average).Average,2)
             Build=$sha
         }
         $row|Export-Csv $dest -NoTypeInformation -Append
-        "$($row.View) $($row.RefreshMs) ms / $($row.RecordSeconds) s $($row.Groups) - $updates updates, $writes samples, $($row.MachinePercent)% CPU, $($row.AvgResidentMiB) MiB"
+        $share=if($used){"$($row.MachinePercent)%"}else{'No tick'}
+        "$($row.View) $($row.RefreshMs) ms / $($row.RecordSeconds) s $($row.Groups) - $updates updates, $writes samples, $share CPU, $cycles cycles, $($row.AvgResidentMiB) MiB"
     }finally{
         if(!$proc.HasExited){
             if($hwnd){[void][BenchWindows]::PostMessage($hwnd,16,[IntPtr]::Zero,[IntPtr]::Zero)}

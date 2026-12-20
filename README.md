@@ -32,6 +32,18 @@ CPU load, energy-based watts, page-ins and disk throughput use differences betwe
 
 These switches control history only. An open live view still reads the metrics it displays. While minimized, live updates stop altogether. Disable both GPU and VRAM to avoid background NVIDIA calls, and disable Cores to skip per-core polling. For the lowest overhead, stop recording before minimizing.
 
+### Check tray CPU use inside Pulse
+
+Open Settings → Benchmark and choose 1, 3 or 5 minutes per run. Run comparison always tests three cases in order. The first turns history off, the second records CPU and RAM, and the third records the groups chosen in Settings. Both recording runs use the configured recording interval even if the main window has stopped recording. Choose a longer run or repeat the test to check whether small differences persist.
+
+Pulse creates a temporary copy of its own executable in the tray for each case. The visible controller keeps its own history and preferences. Only the test process counts toward the table. Leave its tray icon alone. Cancel or close the controller to end the test. No files are created by the in-app test.
+
+- The controller waits for the hidden tray state and a warmup. During measurement it reads Windows process counters from outside the target, with no polling messages sent to its window. At the end it checks tray state, live update count and timestamps of recorded points.
+- CPU share equals 100 × change in process user and kernel CPU time / elapsed time / logical processor count. The elapsed clock uses QueryPerformanceCounter. Average MiB is the working set sampled roughly four times a second.
+- **No tick** means GetProcessTimes did not advance. A positive QueryProcessCycleTime delta still shows execution. Cycles can vary with CPU frequency and workload. Pulse never converts them to time or a CPU percentage. The [Windows cycle counter documentation](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime) describes which work is included.
+- The table measures the whole tray process. Background events can wake a process with history off. The difference between rows is only an estimate of recording overhead. Drivers, the controller and game frame times are outside this measurement.
+- Run `.\verify-benchmark.ps1` in a fresh PowerShell session to cross-check the one-minute test at five-second intervals. It uses a temporary controller with its own recording disabled. The observer reads .NET TotalProcessorTime and the Windows cycle counter for the same PID over a slightly shorter interval. Both readers use the same OS accounting. A separate one-second single-thread workload in test.cmd checks the expected scale of the CPU percentage.
+
 ### Compare live refresh and recording overhead
 
     .\benchmark-history.ps1 -Seconds 20

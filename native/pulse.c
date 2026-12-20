@@ -12,7 +12,7 @@
 #include "tasks.h"
 
 
-enum {OVERVIEW=1,TASKS,CORES,RAM,GUIDE,INTERVAL,PAUSE,NEXT,END_TASK,DISKS,HISTORY,SETTINGS,APPLY,RECORD,TRAY,RETURN_VIEW,LIVE,CLEAR,RESCAN,PRESET1,PRESET2,PRESET5,FREQ1,FREQ2,FREQ5,FREQ10,FREQ30,LOG_CPU,LOG_GPU,LOG_RAM,LOG_VRAM,LOG_DISK,LOG_CORE,H_SUM,H_CPU,H_GPU,H_RAM,H_DISK,H_NEXT,LAST};
+enum {OVERVIEW=1,TASKS,CORES,RAM,GUIDE,INTERVAL,PAUSE,NEXT,END_TASK,DISKS,HISTORY,SETTINGS,APPLY,RECORD,TRAY,RETURN_VIEW,LIVE,CLEAR,RESCAN,PRESET1,PRESET2,PRESET5,FREQ1,FREQ2,FREQ5,FREQ10,FREQ30,LOG_CPU,LOG_GPU,LOG_RAM,LOG_VRAM,LOG_DISK,LOG_CORE,H_SUM,H_CPU,H_GPU,H_RAM,H_DISK,H_NEXT,BENCH,RUN_TEST,SHORT_TEST,MID_TEST,LONG_TEST,LAST};
 static HWND window,buttons[LAST];
 static int view=OVERVIEW,w,h,interval=2000,page,returnView=OVERVIEW;
 static BOOL paused,started;
@@ -37,7 +37,7 @@ static void resetSamples(void){
 }
 static void sample(void){
     if(!started||paused||inTray||IsIconic(window))return;
-    if(view==HISTORY||view==SETTINGS){measureSelf(seconds());return;}
+    if(view==HISTORY||view==SETTINGS||view==BENCH){measureSelf(seconds());return;}
     double now=seconds();
     liveSamples++;
     measureSelf(now);
@@ -233,6 +233,7 @@ static void ramView(HDC dc){
     label(dc,24,h-84,width,14,dim,0,L"Watch for low available RAM and sustained page reads together. Games can also read pages when loading assets.");
 }
 
+#include "benchmark.h"
 #include "views.h"
 static void draw(HDC dc,RECT r){
     SetBkMode(dc,TRANSPARENT);
@@ -243,7 +244,8 @@ static void draw(HDC dc,RECT r){
         Polyline(dc,logo,COUNT(logo));SelectObject(dc,old);DeleteObject(pen);
         label(dc,66,15,80,24,white,0,L"Pulse");fill(dc,0,67,w,1,line);
     }
-    if(view==SETTINGS)settingsView(dc);
+    if(view==BENCH)benchmarkView(dc);
+    else if(view==SETTINGS)settingsView(dc);
     else if(view==HISTORY)timelineView(dc);
     else if(view==TASKS){
         label(dc,24,89,90,15,dim,0,L"Filter tasks");
@@ -256,7 +258,7 @@ static void draw(HDC dc,RECT r){
     else coreView(dc);
     fill(dc,0,h-46,w,1,line);
     label(dc,24,h-33,110,14,paused?gold:mint,0,paused?L"●   Paused":recording?L"●   Recording":L"●   Live");
-    label(dc,140,h-33,w-164,14,dim,1,L"Pulse impact      CPU  %ls       RAM  %.1f MiB",number(ownCpu,2,L"%"),ownRam);
+    label(dc,140,h-33,w-164,14,dim,1,L"Pulse impact      CPU  %ls       RAM  %.1f MiB",cpuText(ownCpu),ownRam);
 }
 static HDC offscreen;
 static HBITMAP buffer;
@@ -298,7 +300,10 @@ static void layout(void){
     place(NEXT,w-108,85,84,34,(view==CORES&&coreCount>8)||(view==DISKS&&diskCount>3));
     place(RESCAN,w-211,85,95,34,view==DISKS);
     place(END_TASK,w-124,82,100,34,view==TASKS);
-    place(RETURN_VIEW,24,83,98,34,settings||view==CORES||view==RAM||view==DISKS);
+    place(RETURN_VIEW,24,83,98,34,settings||view==BENCH||view==CORES||view==RAM||view==DISKS);
+    place(BENCH,357,81,132,34,settings);
+    place(RUN_TEST,w-205,139,160,35,view==BENCH);
+    for(int i=0;i<3;i++)place(SHORT_TEST+i,186+i*82,139,76,35,view==BENCH);
     place(APPLY,260,169,85,33,settings);
     for(int i=0;i<3;i++)place(PRESET1+i,367+i*73,169,66,33,settings);
     place(RECORD,settings?w-183:w-160,settings?265:83,136,35,settings||timeline);
@@ -319,7 +324,7 @@ static void layout(void){
 }
 static void arm(void){
     KillTimer(window,1);
-    if(!paused&&!IsIconic(window)&&!inTray&&view!=SETTINGS&&view!=HISTORY)
+    if(!paused&&!IsIconic(window)&&!inTray&&view!=SETTINGS&&view!=BENCH&&view!=HISTORY)
         SetTimer(window,1,interval,NULL);
 }
 static void armHistory(void){
@@ -336,7 +341,7 @@ static void showInterval(void){
     invalidInterval=FALSE;
 }
 static void changeView(int next){
-    if(next==SETTINGS && view!=SETTINGS)returnView=view;
+    if(next==SETTINGS && view!=SETTINGS&&view!=BENCH)returnView=view;
     if(view==TASKS&&next!=TASKS)freeRows();
     if(next!=OVERVIEW&&!gpuRecording())releaseGpu();
     view=next;page=0;resetSamples();
@@ -382,6 +387,11 @@ static void command(int id){
         detailPage++;InvalidateRect(window,NULL,FALSE);return;
     }
     switch(id){
+    case BENCH:if(view!=BENCH)changeView(BENCH);break;
+    case RUN_TEST:if(view==BENCH)runBench();break;
+    case SHORT_TEST:case MID_TEST:case LONG_TEST:
+        if(!bench.running)bench.duration=durations[id-SHORT_TEST];
+        break;
     case OVERVIEW:case TASKS:case CORES:case RAM:case DISKS:case HISTORY:case SETTINGS:
         if(view!=id)changeView(id);else if(id==CORES||id==RAM)changeView(OVERVIEW);
         break;
@@ -394,7 +404,7 @@ static void command(int id){
     case INTERVAL:
         changeView(SETTINGS);
         SetFocus(intervalEdit);SendMessageW(intervalEdit,EM_SETSEL,0,-1);break;
-    case RETURN_VIEW:changeView(view==SETTINGS?returnView:OVERVIEW);break;
+    case RETURN_VIEW:changeView(view==BENCH?SETTINGS:view==SETTINGS?returnView:OVERVIEW);break;
     case APPLY:{
         WCHAR buf[32];GetWindowTextW(intervalEdit,buf,COUNT(buf));
         if(!parseInterval(buf,&interval)){invalidInterval=TRUE;SetFocus(intervalEdit);break;}
@@ -446,7 +456,7 @@ static void createControls(HWND owner){
     const WCHAR *names[]={L"",L"Performance",L"Tasks",L"Details  ›",L"Details  ›",L"Sensor guide",L"2 s",L"Pause",L"Next  ›",L"End task",
         L"Details  ›",L"History",L"Settings",L"Apply",L"Start recording",L"Off",L"‹  Back",L"Latest",L"Clear",L"Rescan",L"1 s",L"2 s",L"5 s",
         L"1 s",L"2 s",L"5 s",L"10 s",L"30 s",L"CPU",L"GPU",L"RAM",L"VRAM",L"Disks",L"Cores",
-        L"Summary",L"Cores",L"GPU",L"Memory",L"Disks",L"Next  ›"};
+        L"Summary",L"Cores",L"GPU",L"Memory",L"Disks",L"Next  ›",L"Benchmark",L"Run comparison",L"1 min",L"3 min",L"5 min"};
     for(int i=1;i<LAST;i++)
         buttons[i]=CreateWindowW(L"BUTTON",names[i],WS_CHILD|WS_TABSTOP|BS_OWNERDRAW|(i<NEXT?WS_VISIBLE:0),0,0,0,0,owner,(HMENU)(INT_PTR)i,NULL,NULL);
     endButton=buttons[END_TASK];EnableWindow(endButton,FALSE);
@@ -479,6 +489,28 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_APP+10:return temporary?samples:0;
     case WM_APP+11:return temporary?liveSamples:0;
     case WM_APP+12:return temporary?inTray:0;
+    case WM_APP+14:return temporary&&bench.measuring?bench.pid:0;
+    case WM_APP+15:{
+        if(!temporary||wp>=3)return 0;
+        Result r=bench.results[wp];
+        if(!r.valid)return -1;
+        switch(lp){
+        case 0:return (LRESULT)round(r.ms*10000.);
+        case 1:return (LRESULT)r.cycles;
+        case 2:return (LRESULT)round(r.elapsed*1000.);
+        case 3:return r.points;
+        }
+        return 0;
+    }
+    case WM_APP+13:{
+        if(!temporary)return 0;
+        int n=0;
+        for(int i=0;i<samples;i++){
+            UINT_PTR t=(UINT_PTR)(point(i)->at*1000);
+            if(t>wp&&t<=(UINT_PTR)lp)n++;
+        }
+        return n;
+    }
     case WM_DEVICECHANGE:scanned=FALSE;page=0;if(view==DISKS&&!inTray&&!IsIconic(hwnd))PostMessageW(hwnd,WM_COMMAND,RESCAN,0);return 0;
     case WM_MOUSEWHEEL:
         if(view==HISTORY){scrollSamples(-(GET_WHEEL_DELTA_WPARAM(wp)/120)*((LOWORD(wp)&MK_SHIFT)?1:max(1,30/period)));return 0;}
@@ -509,6 +541,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:paint(hwnd);return 0;
     case WM_TIMER:
+        if(wp==3){benchTick();if(view==BENCH&&!inTray)InvalidateRect(hwnd,NULL,FALSE);return 0;}
         if(wp==1)sample();
         if(wp==2&&recording&&!paused){
             recordPoint();
@@ -537,7 +570,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     }
     case WM_DRAWITEM:{
         DRAWITEMSTRUCT *d=(void*)lp;int id=d->CtlID;
-        BOOL active=id==view||(id==OVERVIEW&&(view==RAM||view==CORES||view==DISKS))||(id==TRAY&&hideToTray)||(id==RECORD&&recording)
+        BOOL active=(id>=SHORT_TEST&&id<=LONG_TEST&&durations[id-SHORT_TEST]==bench.duration)||id==view||(id==OVERVIEW&&(view==RAM||view==CORES||view==DISKS))||(id==TRAY&&hideToTray)||(id==RECORD&&recording)
             ||(id>=FREQ1&&id<=FREQ30&&periods[id-FREQ1]==period)
             ||(id>=LOG_CPU&&id<=LOG_CORE&&(mask&(1<<(id-LOG_CPU))))
             ||(id>=H_SUM&&id<=H_DISK&&id-H_SUM==detailMode);
@@ -550,7 +583,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(d->itemState&ODS_FOCUS){InflateRect(&r,-2,-2);DrawFocusRect(dc,&r);}
         return TRUE;
     }
-    case WM_DESTROY:KillTimer(hwnd,1);KillTimer(hwnd,2);removeTray();clearHistory();PostQuitMessage(0);return 0;
+    case WM_DESTROY:closeTarget();KillTimer(hwnd,1);KillTimer(hwnd,2);removeTray();clearHistory();PostQuitMessage(0);return 0;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
@@ -575,6 +608,8 @@ int WINAPI WinMain(HINSTANCE inst,HINSTANCE prev,LPSTR args,int show){
     if(strstr(args,"--record"))recording=TRUE;
     if(strstr(args,"--no-history"))recording=FALSE;
     if(strstr(args,"--no-tray"))hideToTray=FALSE;
+    const char *groups=strstr(args,"--groups=");
+    if(temporary&&groups&&atoi(groups+9)>0&&atoi(groups+9)<=ALL_LOG)mask=atoi(groups+9);
     if(strstr(args,"--light"))mask=CPU_LOG|RAM_LOG;
     const char *cadence=strstr(args,"--history-seconds=");
     if(cadence&&validPeriod(atoi(cadence+18)))period=atoi(cadence+18);
@@ -589,6 +624,10 @@ int WINAPI WinMain(HINSTANCE inst,HINSTANCE prev,LPSTR args,int show){
     started=TRUE;
     armHistory();
     changeView(strstr(args,"--tasks")?TASKS:strstr(args,"--cores")?CORES:strstr(args,"--ram")?RAM:strstr(args,"--disks")?DISKS:OVERVIEW);
+    if(temporary&&strstr(args,"--probe")){
+        SetWindowTextW(window,L"Pulse tray benchmark");
+        ShowWindow(window,SW_SHOWMINNOACTIVE);
+    }
     MSG msg;
     while(GetMessageW(&msg,NULL,0,0)>0){
         if(msg.message==WM_KEYDOWN&&view==SETTINGS&&msg.wParam==VK_RETURN&&msg.hwnd==intervalEdit){command(APPLY);continue;}
