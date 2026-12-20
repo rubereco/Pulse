@@ -34,7 +34,7 @@ These switches control history only. An open live view still reads the metrics i
 
 ### Execution modes and CPU readings
 
-The footer shows the active mode, Total CPU, Main thread and resident memory. Total CPU is Pulse process time divided by elapsed time and logical processor count. Main thread is measured separately with GetThreadTimes and divided by elapsed time alone. Both are percentages. One busy monitoring thread can approach 100% on the thread scale while using about 6.25% of total processor time on a 16-thread machine. The thread may move between logical processors. No tick means the corresponding time counter did not advance.
+The footer shows the active mode, physical core and logical thread, Total CPU, Main thread and resident memory. Core and Thread use the numbering from CPU details. They show where Pulse was running when the footer was drawn. Windows can move the thread between refreshes. Total CPU is Pulse process time divided by elapsed time and logical processor count. Main thread is measured separately with GetThreadTimes and divided by elapsed time alone. Both are percentages. One busy monitoring thread can approach 100% on the thread scale while using about 6.25% of total processor time on a 16-thread machine. The thread may move between logical processors. No tick means the corresponding time counter did not advance.
 
 Open **Settings → Execution**. Changes apply immediately to the main monitoring thread. They do not change another application's priority or a system power plan.
 

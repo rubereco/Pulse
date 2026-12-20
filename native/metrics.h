@@ -28,9 +28,11 @@ static double cpuUsage(Times *previous){
     return busy((Times){.idle=ticks(i),.kernel=ticks(k),.user=ticks(u)},64,previous);
 }
 static struct {int first,count;} cores[64];
-static int coreCount,threadCount,logical[64];
+static int coreCount,threadCount,logical[64],physicalCore[64];
+static BOOL multipleGroups;
 static WCHAR model[128]=L"CPU";
 static void topology(void){
+    multipleGroups=GetActiveProcessorGroupCount()>1;
     SYSTEM_INFO info; GetSystemInfo(&info); threadCount=info.dwNumberOfProcessors;
     DWORD size=sizeof(model);
     RegGetValueW(HKEY_LOCAL_MACHINE,L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",L"ProcessorNameString",RRF_RT_REG_SZ,NULL,model,&size);
@@ -44,11 +46,22 @@ static void topology(void){
         if(coreCount>=64){coreCount=0;return;}
         cores[coreCount].first=pos;
         for(int j=0;j<threadCount && pos<64;j++)
-            if(entries[i].ProcessorMask&(1ull<<j))logical[pos++]=j;
+            if(entries[i].ProcessorMask&(1ull<<j)){logical[pos++]=j;physicalCore[j]=coreCount;}
         cores[coreCount].count=pos-cores[coreCount].first;
         if(cores[coreCount].count)coreCount++;
     }
     if(pos!=threadCount)coreCount=0;
+}
+// The UI and sensor work run on this thread. Windows can move it between frames.
+static const WCHAR *currentPlacement(void){
+    static WCHAR location[64];
+    PROCESSOR_NUMBER cpu;
+    GetCurrentProcessorNumberEx(&cpu);
+    if(multipleGroups)swprintf(location,COUNT(location),L"Group %u · Thread %u",(unsigned)cpu.Group,(unsigned)cpu.Number);
+    else if(coreCount&&cpu.Number<threadCount)
+        swprintf(location,COUNT(location),L"Core %d · Thread %u",physicalCore[cpu.Number],(unsigned)cpu.Number);
+    else swprintf(location,COUNT(location),L"Thread %u",(unsigned)cpu.Number);
+    return location;
 }
 // Signed PawnIO AMD Family 17 module, fixed read-only requests.
 static HANDLE sensor=INVALID_HANDLE_VALUE;

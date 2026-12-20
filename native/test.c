@@ -33,6 +33,11 @@ int main(int argc,char **argv){
     BOOL modePreview=argc==2&&!strcmp(argv[1],"--modes-preview");
     INITCOMMONCONTROLSEX init={sizeof(init),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&init);
     topology();findLowCpus();
+    for(int i=0;i<coreCount;i++)for(int j=0;j<cores[i].count;j++)
+        CHECK(physicalCore[logical[cores[i].first+j]]==i);
+    CHECK(wcsstr(currentPlacement(),L"Thread "));
+    printf("History payload: %zu fixed bytes, %zu bytes per disk, %zu bytes for core data\n",
+        sizeof(PointSample),sizeof(DiskReading),sizeof(float)*(threadCount+coreCount));
     printf("Eligible low-ranked processors: %ls\n",lowList);
     DWORD_PTR original,system;
     CHECK(GetProcessAffinityMask(GetCurrentProcess(),&original,&system));
@@ -45,6 +50,8 @@ int main(int argc,char **argv){
         ULONG ids[64],count=0;
         CHECK(GetThreadSelectedCpuSets(GetCurrentThread(),ids,64,&count)&&count==lowCount);
         CHECK(applyMode(PINNED));
+        printf("Pinned footer: %ls\n",currentPlacement());
+        CHECK(lowMask & ((DWORD_PTR)1<<GetCurrentProcessorNumber()));
         GROUP_AFFINITY actual;
         CHECK(GetThreadGroupAffinity(GetCurrentThread(),&actual)&&actual.Mask==lowMask);
         CHECK(applyMode(GAMING)&&GetThreadPriority(GetCurrentThread())==THREAD_PRIORITY_BELOW_NORMAL);

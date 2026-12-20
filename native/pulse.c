@@ -280,7 +280,8 @@ static void draw(HDC dc,RECT r){
     else coreView(dc);
     fill(dc,0,h-46,w,1,line);
     label(dc,24,h-33,110,14,paused?gold:mint,0,paused?L"●   Paused":recording?L"●   Recording":L"●   Live");
-    label(dc,140,h-33,w-164,14,dim,1,L"%ls     Total CPU  %ls     Main thread  %ls     RAM  %.1f MiB",modeNames[execution],cpuText(ownCpu),cpuText(ownThread),ownRam);
+    label(dc,140,h-33,w-164,14,dim,1,L"%ls    |    %ls    |    Total CPU  %ls    Main thread  %ls    RAM  %.1f MiB",
+        modeNames[execution],currentPlacement(),cpuText(ownCpu),cpuText(ownThread),ownRam);
 }
 static HDC offscreen;
 static HBITMAP buffer;
@@ -442,7 +443,7 @@ static void command(int id){
         L"GPU metrics come from the first NVIDIA card. Fan percentage is requested speed. Component power excludes other parts of the PC.\n\n"
         L"RAM details shows physical memory and commit. Windows can reuse standby pages. Modified pages need a write before reuse. Commit tracks memory promised against the system limit. Page reads include mapped files and game assets.\n\n"
         L"Tasks shows working sets as MiB and as a percentage of usable RAM. Shared pages can count more than once. I/O includes files, devices and networks.\n\n"
-        L"Total CPU measures Pulse across all logical processors. Main thread shows monitoring thread time against one processor. No tick means no CPU time was credited. Ctrl+B opens the execution benchmark. Pause suspends live monitoring and history.",L"Pulse  •  Sensor guide",MB_OK);break;
+        L"Core and Thread show where Pulse ran at the last footer redraw. Windows can move it between updates. Total CPU measures Pulse across all logical processors. Main thread shows monitoring thread time against one processor. No tick means no CPU time was credited. Ctrl+B opens the execution benchmark. Pause suspends live monitoring and history.",L"Pulse  •  Sensor guide",MB_OK);break;
     case INTERVAL:
         changeView(SETTINGS);
         SetFocus(intervalEdit);SendMessageW(intervalEdit,EM_SETSEL,0,-1);break;
