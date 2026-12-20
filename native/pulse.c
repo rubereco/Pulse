@@ -1,0 +1,561 @@
+#define UNICODE
+#define _UNICODE
+
+#include <windows.h>
+#include <commctrl.h>
+#include <shlwapi.h>
+#include <uxtheme.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <wchar.h>
+#include "metrics.h"
+#include "tasks.h"
+
+
+enum {OVERVIEW=1,TASKS,CORES,RAM,GUIDE,INTERVAL,PAUSE,NEXT,END_TASK,DISKS,HISTORY,SETTINGS,APPLY,RECORD,TRAY,RETURN_VIEW,LIVE,CLEAR,RESCAN,PRESET1,PRESET2,PRESET5,LAST};
+static HWND window,buttons[LAST];
+static int view=OVERVIEW,w,h,interval=2000,page,returnView=OVERVIEW;
+static BOOL paused,started;
+#include "disks.h"
+#include "session.h"
+static double lastSensors,lastBucket;
+static BOOL invalidInterval,dragging;
+static double cpu,temp,watts,usedRam;
+static COLORREF bg=RGB(12,16,23),panel=RGB(21,28,38),line=RGB(40,50,65),dim=RGB(161,176,196),
+    white=RGB(238,244,255),mint=RGB(86,224,186),blue=RGB(119,180,255),purple=RGB(188,154,255),gold=RGB(245,196,117);
+static HFONT fonts[32][2];
+static HBRUSH panelBrush;
+typedef struct {double at,load[64];} Frame;
+static Frame history[1024];
+static int head,length;
+static Frame *frame(int i){return &history[(head+i)&1023];}
+static void resetSamples(void){
+    head=length=0;lastSensors=lastBucket=0;pageTime=0;
+    memset(counters,0,sizeof(counters));memset(prior,0,sizeof(prior));
+    cpu=temp=watts=NAN;
+}
+static void sample(void){
+    if(!started||paused||inTray||IsIconic(window))return;
+    if(view==HISTORY||view==SETTINGS){measureSelf(seconds());return;}
+    double now=seconds();
+    measureSelf(now);
+    if(view==TASKS){
+        queryFailed=!readRows(now);
+        if(queryFailed)current.n=0;
+        filterRows();
+        RECT status={340,80,w-130,120},foot={140,h-44,w,h};
+        InvalidateRect(window,&status,FALSE);InvalidateRect(window,&foot,FALSE);
+        return;
+    }
+    // Coalesce graph points only. Numeric CPU load still updates at the requested rate.
+    while(length&&(length==1024||now-frame(0)->at>60)){head=(head+1)&1023;length--;}
+    if(!length||now-lastBucket>=.063){length++;lastBucket=now;}
+    Frame *f=frame(length-1);f->at=now;
+    if(view==DISKS){
+        readDrives(now);
+        for(int i=0;i<diskCount;i++)f->load[i]=drives[i].busy;
+    }else if(view==RAM){
+        memoryDetails(now);
+        f->load[0]=100*ram.available/ram.total;f->load[1]=100*(ram.standby+ram.modified)/ram.total;
+        ram.low=ram.available;
+        for(int i=0;i<length;i++)ram.low=fmin(ram.low,frame(i)->load[0]*ram.total/100);
+    }else{
+        double reading=cpuUsage();if(isfinite(reading))cpu=reading;
+        BOOL hardware=!lastSensors||now-lastSensors>=.25;
+        if(hardware){temp=temperature();watts=power(64,now);lastSensors=now;}
+        if(view==CORES){
+            sampleCores(f->load,now,hardware);
+            if(length>1)for(int j=0;j<threadCount&&j<64;j++)
+                if(!isfinite(f->load[j]))f->load[j]=frame(length-2)->load[j];
+        }
+        else{
+            MEMORYSTATUSEX m={.dwLength=sizeof(m)};
+            if(GlobalMemoryStatusEx(&m)){ram.total=m.ullTotalPhys/GIB;usedRam=ram.total-m.ullAvailPhys/GIB;}
+            if(hardware){readGpu();readDrives(now);}
+            f->load[0]=cpu;f->load[1]=nv.load;
+            f->load[2]=100*usedRam/ram.total;f->load[3]=100*nv.used/nv.total;f->load[4]=maxBusy;
+        }
+    }
+    RECT dirty={0,70,w,h};InvalidateRect(window,&dirty,FALSE);
+}
+static HFONT font(int size,int bold){
+    HFONT *p=&fonts[size][bold];
+    if(!*p)*p=CreateFontW(-size,0,0,0,bold?600:400,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+    return *p;
+}
+static void fill(HDC dc,int x,int y,int width,int height,COLORREF c){
+    RECT r={x,y,x+width,y+height};SetDCBrushColor(dc,c);FillRect(dc,&r,GetStockObject(DC_BRUSH));
+}
+static void card(HDC dc,int x,int y,int width,int height){
+    SelectObject(dc,GetStockObject(NULL_PEN));SelectObject(dc,GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc,panel);RoundRect(dc,x,y,x+width,y+height,22,22);
+}
+static void label(HDC dc,int x,int y,int width,int size,COLORREF color,BOOL right,const WCHAR *fmt,...){
+    WCHAR buf[320];va_list args;va_start(args,fmt);vswprintf(buf,COUNT(buf),fmt,args);va_end(args);
+    RECT r={x,y,x+width,y+size+10};
+    SetTextColor(dc,color);SelectObject(dc,font(size,size>=16));
+    DrawTextW(dc,buf,-1,&r,DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS|(right?DT_RIGHT:0));
+}
+// Separate temporary strings for multiple formatted readings in one label.
+static const WCHAR *number(double val,int precision,const WCHAR *suffix){
+    static WCHAR slots[16][56];static int slot;
+    if(!isfinite(val))return L"—";
+    WCHAR *p=slots[slot];slot=(slot+1)%16;
+    swprintf(p,56,L"%.*f%ls",precision,val,suffix);return p;
+}
+static const WCHAR *sizeText(double v){return v>0&&v<1?number(v*1024,0,L" MiB"):number(v,2,L" GiB");}
+static void plot(HDC dc,int x,int y,int width,int height,int index,COLORREF color){
+    if(height<1||width<1)return;
+    for(int i=0;i<=4;i++)fill(dc,x,y+i*height/4,width,1,line);
+    for(int i=0;i<=6;i++)fill(dc,x+i*width/6,y,1,height,line);
+    if(!length)return;
+    POINT pts[1026];int count=0;
+    for(int i=0;i<length;i++){
+        Frame *f=frame(i);double v=f->load[index];
+        if(!isfinite(v)){count=0;continue;}
+        pts[count++]=(POINT){x+width-(int)((frame(length-1)->at-f->at)*width/60),y+height-(int)(height*fmin(100,fmax(0,v))/100)};
+    }
+    if(!count)return;
+    POINT p=pts[count-1];
+    if(count>1){
+        pts[count]=(POINT){p.x,y+height};pts[count+1]=(POINT){pts[0].x,y+height};
+        SelectObject(dc,GetStockObject(NULL_PEN));SelectObject(dc,GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc,RGB((GetRValue(color)+105)/6,(GetGValue(color)+140)/6,(GetBValue(color)+190)/6));
+        Polygon(dc,pts,count+2);
+        SelectObject(dc,GetStockObject(DC_PEN));SetDCPenColor(dc,color);Polyline(dc,pts,count);
+        for(int i=0;i<count;i++)pts[i].y--;
+        Polyline(dc,pts,count);
+    }
+    SetDCBrushColor(dc,color);SelectObject(dc,GetStockObject(NULL_PEN));SelectObject(dc,GetStockObject(DC_BRUSH));
+    Ellipse(dc,p.x-3,p.y-3,p.x+4,p.y+4);
+}
+static void overview(HDC dc){
+    label(dc,24,85,300,23,white,0,L"System overview");
+    label(dc,330,95,w-354,14,dim,1,L"Last 60 seconds   /   %ls refresh",intervalTitle(interval));
+    int cw=(w-64)/2,small=max(120,(h-200)/4),ch=h-199-small;
+    for(int i=0;i<2;i++){
+        int x=24+i*(cw+16),y=136,third=(cw-40)/3;COLORREF c=i?blue:mint;
+        card(dc,x,y,cw,ch);
+        label(dc,x+20,y+14,65,21,c,0,i?L"GPU":L"CPU");
+        label(dc,x+76,y+20,cw-(i?95:176),14,dim,1,L"%ls",i?nv.name:model);
+        const WCHAR *names[]={L"Load",L"Temperature",L"Power"};
+        double values[]={i?nv.load:cpu,i?nv.tempC:temp,i?nv.power:watts};
+        for(int j=0;j<3;j++){
+            int left=x+20+j*third;
+            label(dc,left,y+58,third,14,dim,0,L"%ls",names[j]);
+            label(dc,left,y+76,third,cw<450?24:28,j?white:c,0,L"%ls",number(values[j],j==2,j==0?L"%":j==1?L" °C":L" W"));
+        }
+        plot(dc,x+21,y+132,cw-42,ch-205,i,c);
+        label(dc,x+20,y+ch-68,100,12,dim,0,L"60 sec ago");
+        label(dc,x+20,y+ch-68,cw-40,12,dim,1,L"Load   •   0–100%%");
+        if(i)label(dc,x+20,y+ch-37,cw-40,14,dim,0,L"Clock  %ls       Fan  %ls",number(nv.mhz,0,L" MHz"),number(nv.rpmPct,0,L"%"));
+        else label(dc,x+20,y+ch-37,cw-40,14,dim,0,L"%d cores   ·   %d threads   ·   %ls",coreCount,threadCount,sensorStatus);
+    }
+    int step=(w-32)/3,y=152+ch;
+    for(int i=0;i<3;i++){
+        int x=24+i*step,width=step-16;
+        COLORREF c=i==0?purple:i==1?gold:blue;
+        card(dc,x,y,width,small);
+        double used=i?nv.used:usedRam,total=i?nv.total:ram.total;
+        label(dc,x+16,y+11,85,18,c,0,i==0?L"RAM":i==1?L"VRAM":L"Disks");
+        label(dc,x+16,y+40,108,25,white,0,L"%ls",number(i==2?maxBusy:100*used/total,0,L"%"));
+        if(i==2)label(dc,x+16,y+small-32,width-27,13,dim,0,L"R  %ls    W  %ls",number(totalRead,1,L" MiB/s"),number(totalWrite,1,L" MiB/s"));
+        else label(dc,x+16,y+small-32,width-27,14,dim,0,L"%ls / %ls",number(used,1,L""),number(total,1,L" GiB"));
+        plot(dc,x+116,y+44,width-134,small-85,i+2,c);
+    }
+}
+static void coreView(HDC dc){
+    label(dc,134,85,150,22,white,0,L"CPU details");
+    label(dc,284,90,w-510,16,dim,0,L"Package    %ls     /     %ls",number(temp,1,L" °C"),number(watts,1,L" W"));
+    label(dc,w-230,88,116,17,mint,1,L"%ls total",number(cpu,0,L"%"));
+    if(!coreCount){label(dc,24,150,500,16,dim,0,L"Processor topology unavailable");return;}
+    int cw=(w-84)/4,ch=(h-232)/2;
+    for(int i=0;i<8&&page*8+i<coreCount;i++){
+        int id=page*8+i,x=24+i%4*(cw+12),y=132+i/4*(ch+12),n=cores[id].count;
+        card(dc,x,y,cw,ch);
+        label(dc,x+14,y+10,95,17,white,0,L"Core %d",id);
+        double avg=0;int slot=(ch-70)/n;
+        for(int j=0;j<n;j++){
+            int k=logical[cores[id].first+j],top=y+60+j*slot;
+            COLORREF c=j?blue:mint;
+            double v=length?frame(length-1)->load[k]:NAN;avg+=v/n;
+            label(dc,x+14,top,100,13,dim,0,L"Thread %d",k);
+            label(dc,x+110,top,cw-124,13,c,1,L"%ls",number(v,1,L"%"));
+            if(slot>38)plot(dc,x+15,top+24,cw-30,slot-30,k,c);
+        }
+        label(dc,x+100,y+10,cw-114,17,mint,1,L"%ls",number(avg,1,L"%"));
+        label(dc,x+14,y+33,cw-28,14,gold,0,L"%ls",number(length?coreWatts[id]:NAN,2,L" W"));
+    }
+    label(dc,24,h-80,w-240,14,dim,0,length<2?L"Waiting for the next sample…":L"60 seconds   ·   Each thread shows 0–100%% busy time");
+    label(dc,w-225,h-80,201,14,dim,1,L"%d cores   /   %d threads",coreCount,threadCount);
+}
+static void ramView(HDC dc){
+    label(dc,134,86,180,22,white,0,L"RAM details");
+    label(dc,230,94,w-254,14,dim,1,L"%ls usable   /   Last 60 seconds",sizeText(ram.total));
+    int width=w-48,bar=width-36;
+    card(dc,24,132,width,144);
+    label(dc,42,144,220,16,white,0,L"Physical memory");
+    label(dc,280,146,w-322,14,dim,1,L"Standby memory is ready for reuse");
+    double parts[]={ram.active,ram.modified,ram.standby,ram.free};
+    COLORREF colors[]={purple,gold,blue,mint};
+    const WCHAR *labels[]={L"In use",L"Modified",L"Standby",L"Free + zeroed"};
+    int offset=0;double sum=0;
+    fill(dc,42,177,bar,17,line);
+    for(int i=0;i<4;i++){
+        int left=42+i*bar/4;
+        if(ram.total>0&&isfinite(parts[i])){
+            sum+=parts[i];int edge=(int)(bar*sum/ram.total+.5);
+            if(edge>offset)fill(dc,42+offset,177,edge-offset,17,colors[i]);
+            offset=edge;
+        }
+        fill(dc,left,214,8,8,colors[i]);
+        label(dc,left+15,207,bar/4-16,14,dim,0,L"%ls",labels[i]);
+        label(dc,left,228,bar/4-4,20,white,0,L"%ls",sizeText(parts[i]));
+    }
+    int half=(w-62)/2,trend=h-486;
+    for(int i=0;i<2;i++){
+        int x=24+i*(half+14),y=290;COLORREF c=i?blue:mint;
+        card(dc,x,y,half,trend);
+        label(dc,x+17,y+10,130,17,c,0,i?L"Cached":L"Available");
+        label(dc,x+140,y+6,half-157,21,white,1,L"%ls",sizeText(i?ram.standby+ram.modified:ram.available));
+        plot(dc,x+18,y+47,half-36,trend-85,i,c);
+        label(dc,x+17,y+trend-30,half-30,13,dim,0,i?L"Standby + modified   ·   Includes reusable data":L"Standby + free   ·   Low  %ls",sizeText(ram.low));
+    }
+    int y=h-182,mid=w/2;
+    card(dc,24,y,width,84);fill(dc,mid,y+15,1,54,line);
+    label(dc,42,y+10,300,14,dim,0,L"Committed / limit");
+    label(dc,42,y+34,half-110,20,white,0,L"%ls / %ls",number(ram.commit,1,L""),number(ram.limit,1,L" GiB"));
+    label(dc,mid-105,y+34,85,20,purple,1,L"%ls",number(100*ram.commit/ram.limit,0,L"%"));
+    label(dc,mid+20,y+10,half-30,14,dim,0,L"Pages read from storage");
+    label(dc,mid+20,y+34,half-30,20,white,0,L"%ls",number(ram.rate,0,L" pages/s"));
+    label(dc,24,h-84,width,14,dim,0,L"Watch for low available RAM and sustained page reads together. Games can also read pages when loading assets.");
+}
+
+#include "views.h"
+static void draw(HDC dc,RECT r){
+    SetBkMode(dc,TRANSPARENT);
+    fill(dc,r.left,r.top,r.right-r.left,r.bottom-r.top,bg);
+    if(r.top<68){
+        POINT logo[]={{24,35},{32,35},{37,23},{44,45},{49,35},{57,35}};
+        HPEN pen=CreatePen(PS_SOLID,3,mint);HGDIOBJ old=SelectObject(dc,pen);
+        Polyline(dc,logo,COUNT(logo));SelectObject(dc,old);DeleteObject(pen);
+        label(dc,66,15,80,24,white,0,L"Pulse");fill(dc,0,67,w,1,line);
+    }
+    if(view==SETTINGS)settingsView(dc);
+    else if(view==HISTORY)timelineView(dc);
+    else if(view==TASKS){
+        label(dc,24,89,90,15,dim,0,L"Filter tasks");
+        label(dc,352,89,210,14,dim,0,queryFailed?L"Query failed":L"%d of %d processes",shownCount,current.n);
+        label(dc,24,h-80,w-48,14,dim,0,L"RAM %% uses total physical memory. Shared pages can count toward several processes.");
+    }else if(!length)label(dc,24,86,w-48,18,dim,0,L"Resume to collect samples.");
+    else if(view==OVERVIEW)overview(dc);
+    else if(view==RAM)ramView(dc);
+    else if(view==DISKS)diskView(dc);
+    else coreView(dc);
+    fill(dc,0,h-46,w,1,line);
+    label(dc,24,h-33,110,14,paused?gold:mint,0,paused?L"●   Paused":recording?L"●   Recording":L"●   Live");
+    label(dc,140,h-33,w-164,14,dim,1,L"Pulse impact      CPU  %ls       RAM  %.1f MiB",number(ownCpu,2,L"%"),ownRam);
+}
+static HDC offscreen;
+static HBITMAP buffer;
+static void dropBuffer(void){
+    if(offscreen)DeleteDC(offscreen);
+    if(buffer)DeleteObject(buffer);
+    offscreen=NULL;buffer=NULL;
+}
+static void paint(HWND hwnd){
+    PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);
+    if(!IsIconic(hwnd)&&w&&h){
+        if(!offscreen){
+            offscreen=CreateCompatibleDC(dc);buffer=CreateCompatibleBitmap(dc,w,h);
+            if(!buffer||!offscreen)dropBuffer();else SelectObject(offscreen,buffer);
+        }
+        RECT r=ps.rcPaint;
+        if(offscreen){
+            draw(offscreen,r);
+            BitBlt(dc,r.left,r.top,r.right-r.left,r.bottom-r.top,offscreen,r.left,r.top,SRCCOPY);
+        }else draw(dc,r);
+    }
+    EndPaint(hwnd,&ps);
+}
+static void place(int id,int x,int y,int width,int height,BOOL visible){
+    MoveWindow(buttons[id],x,y,width,height,TRUE);
+    ShowWindow(buttons[id],visible?SW_SHOWNA:SW_HIDE);
+}
+static void layout(void){
+    if(!grid)return;
+    BOOL home=view==OVERVIEW,settings=view==SETTINGS,timeline=view==HISTORY;
+    int small=max(120,(h-200)/4),bottom=h-47-small,step=(w-32)/3;
+    place(OVERVIEW,152,17,118,34,TRUE);place(TASKS,274,17,73,34,TRUE);
+    place(HISTORY,351,17,82,34,TRUE);
+    place(GUIDE,w-413,17,104,34,TRUE);place(SETTINGS,w-305,17,89,34,TRUE);
+    place(INTERVAL,w-212,17,100,34,TRUE);place(PAUSE,w-108,17,86,34,TRUE);
+    place(CORES,24+(w-64)/2-93,147,80,30,home);
+    place(RAM,24+step-109,bottom+7,80,30,home);
+    place(DISKS,24+3*step-109,bottom+7,80,30,home);
+    place(NEXT,w-108,85,84,34,(view==CORES&&coreCount>8)||(view==DISKS&&diskCount>3));
+    place(RESCAN,w-211,85,95,34,view==DISKS);
+    place(END_TASK,w-124,82,100,34,view==TASKS);
+    place(RETURN_VIEW,24,83,98,34,settings||view==CORES||view==RAM||view==DISKS);
+    place(APPLY,268,185,90,35,settings);
+    for(int i=0;i<3;i++)place(PRESET1+i,388+i*78,185,72,35,settings);
+    place(RECORD,settings?w-183:w-160,settings?338:83,136,35,settings||timeline);
+    place(TRAY,w-183,455,136,35,settings);
+    place(LIVE,w-308,83,73,35,timeline);place(CLEAR,w-231,83,67,35,timeline);
+    MoveWindow(intervalEdit,44,187,124,32,TRUE);
+    ShowWindow(intervalEdit,settings?SW_SHOWNA:SW_HIDE);
+    MoveWindow(searchBox,115,86,220,28,TRUE);
+    MoveWindow(grid,24,128,w-48,max(60,h-218),TRUE);
+    ListView_SetColumnWidth(grid,0,max(170,w-680));
+}
+static void arm(void){
+    KillTimer(window,1);
+    if(!paused&&!IsIconic(window)&&!inTray&&view!=SETTINGS&&view!=HISTORY)
+        SetTimer(window,1,interval,NULL);
+}
+static void armHistory(void){
+    KillTimer(window,2);
+    sessionAt=0;
+    if(recording&&!paused){
+        recordPoint();
+        SetTimer(window,2,2000,NULL);
+    }
+}
+static void showInterval(void){
+    WCHAR buf[24];swprintf(buf,COUNT(buf),L"%.5g",interval/1000.);
+    SetWindowTextW(intervalEdit,buf);SetWindowTextW(buttons[INTERVAL],intervalTitle(interval));
+    invalidInterval=FALSE;
+}
+static void changeView(int next){
+    if(next==SETTINGS && view!=SETTINGS)returnView=view;
+    if(view==TASKS&&next!=TASKS)freeRows();
+    if(next!=OVERVIEW&&!recording)releaseGpu();
+    view=next;page=0;resetSamples();
+    if(!recording){diskStamp=0;for(int i=0;i<diskCount;i++)drives[i].ready=FALSE;}
+    if(view==SETTINGS)showInterval();
+    if(view==DISKS)scanDrives();
+    BOOL tasks=view==TASKS;
+    ShowWindow(grid,tasks?SW_SHOWNA:SW_HIDE);ShowWindow(searchBox,tasks?SW_SHOWNA:SW_HIDE);
+    layout();
+    for(int i=1;i<LAST;i++)InvalidateRect(buttons[i],NULL,FALSE);
+    sample();arm();InvalidateRect(window,NULL,FALSE);
+}
+static void command(int id){
+    switch(id){
+    case OVERVIEW:case TASKS:case CORES:case RAM:case DISKS:case HISTORY:case SETTINGS:
+        if(view!=id)changeView(id);else if(id==CORES||id==RAM)changeView(OVERVIEW);
+        break;
+    case GUIDE:
+        MessageBoxW(window,L"CPU load is busy time across logical processors. CPU details groups threads by core. Ryzen reports shared package temperature and energy per core. Watts are averages between readings. Dashes indicate missing or warming sensors.\n\n"
+        L"GPU metrics come from the first NVIDIA card. Fan percentage is requested speed. Component power excludes other parts of the PC.\n\n"
+        L"RAM details shows physical memory and commit. Windows can reuse standby pages. Modified pages need a write before reuse. Commit tracks memory promised against the system limit. Page reads include mapped files and game assets.\n\n"
+        L"Tasks shows working sets as MiB and as a percentage of usable RAM. Shared pages can count more than once. I/O includes files, devices and networks.\n\n"
+        L"Pulse impact shows process CPU over about five seconds and resident RAM. Settings controls refresh speed and tray behavior. Optional history keeps sampling while minimized. Pause suspends all updates.",L"Pulse  •  Sensor guide",MB_OK);break;
+    case INTERVAL:
+        changeView(SETTINGS);
+        SetFocus(intervalEdit);SendMessageW(intervalEdit,EM_SETSEL,0,-1);break;
+    case RETURN_VIEW:changeView(view==SETTINGS?returnView:OVERVIEW);break;
+    case APPLY:{
+        WCHAR buf[32];GetWindowTextW(intervalEdit,buf,COUNT(buf));
+        if(!parseInterval(buf,&interval)){invalidInterval=TRUE;SetFocus(intervalEdit);break;}
+        showInterval();changeView(returnView);break;
+    }
+    case PRESET1:case PRESET2:case PRESET5:
+        interval=id==PRESET1?1000:id==PRESET2?2000:5000;
+        showInterval();changeView(returnView);break;
+    case RECORD:
+        recording=!recording;
+        SetWindowTextW(buttons[RECORD],recording?L"Stop recording":L"Start recording");
+        armHistory();if(!recording&&view!=OVERVIEW)releaseGpu();
+        break;
+    case TRAY:
+        hideToTray=!hideToTray;SetWindowTextW(buttons[TRAY],hideToTray?L"On":L"Off");break;
+    case CLEAR:clearHistory();if(recording)recordPoint();break;
+    case LIVE:cursor=0;break;
+    case RESCAN:changeView(DISKS);break;
+    case PAUSE:
+        paused=!paused;SetWindowTextW(buttons[id],paused?L"Resume":L"Pause");
+        if(!paused){resetSamples();impactTime=0;ownCpu=NAN;snapshotTime=0;current.n=0;sample();}
+        arm();armHistory();break;
+    case NEXT:page=(page+1)%max(1,view==DISKS?(diskCount+2)/3:(coreCount+7)/8);break;
+    case END_TASK:endTask(window);break;
+    }
+    InvalidateRect(window,NULL,FALSE);
+}
+static LRESULT CALLBACK listProc(HWND child,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data){
+    (void)id;(void)data;
+    if(msg==WM_NOTIFY){
+        NMHDR *note=(void*)lp;
+        if(note->code==NM_CUSTOMDRAW && note->hwndFrom==ListView_GetHeader(child)){
+            NMCUSTOMDRAW *cd=(void*)lp;
+            if(cd->dwDrawStage==CDDS_PREPAINT)return CDRF_NOTIFYITEMDRAW;
+            if(cd->dwDrawStage==CDDS_ITEMPREPAINT && cd->dwItemSpec<COUNT(headers)){
+                int col=(int)cd->dwItemSpec;
+                RECT r=cd->rc;
+                HDC dc=cd->hdc;
+                int saved=SaveDC(dc);
+                fill(dc,r.left,r.top,r.right-r.left,r.bottom-r.top,line);
+                SetBkMode(dc,TRANSPARENT);
+                label(dc,r.left+6,r.top+3,r.right-r.left-12,14,white,col!=0,L"%ls%ls",headers[col],
+                    col==sortCol?(sortDir>0?L"  ▲":L"  ▼"):L"");
+                RestoreDC(dc,saved);
+                return CDRF_SKIPDEFAULT;
+            }
+        }
+    }
+    return DefSubclassProc(child,msg,wp,lp);
+}
+static void createControls(HWND owner){
+    const WCHAR *names[]={L"",L"Performance",L"Tasks",L"Details  ›",L"Details  ›",L"Sensor guide",L"2 s",L"Pause",L"Next  ›",L"End task",
+        L"Details  ›",L"History",L"Settings",L"Apply",L"Start recording",L"Off",L"‹  Back",L"Latest",L"Clear",L"Rescan",L"1 s",L"2 s",L"5 s"};
+    for(int i=1;i<LAST;i++)
+        buttons[i]=CreateWindowW(L"BUTTON",names[i],WS_CHILD|WS_TABSTOP|BS_OWNERDRAW|(i<NEXT?WS_VISIBLE:0),0,0,0,0,owner,(HMENU)(INT_PTR)i,NULL,NULL);
+    endButton=buttons[END_TASK];EnableWindow(endButton,FALSE);
+    panelBrush=CreateSolidBrush(panel);
+    trayRestart=RegisterWindowMessageW(L"TaskbarCreated");
+    intervalEdit=CreateWindowW(L"EDIT",L"2",WS_CHILD|WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,0,0,0,0,owner,(HMENU)100,NULL,NULL);
+    SendMessageW(intervalEdit,WM_SETFONT,(WPARAM)font(19,0),0);
+    SendMessageW(intervalEdit,EM_SETLIMITTEXT,12,0);
+    searchBox=CreateWindowExW(0,L"EDIT",NULL,WS_CHILD|WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,0,0,0,0,owner,(HMENU)101,NULL,NULL);
+    SendMessageW(searchBox,WM_SETFONT,(WPARAM)font(17,0),0);
+    SendMessageW(searchBox,EM_SETLIMITTEXT,259,0);
+    grid=CreateWindowW(WC_LISTVIEWW,NULL,WS_CHILD|WS_TABSTOP|LVS_REPORT|LVS_OWNERDATA|LVS_SINGLESEL|LVS_SHOWSELALWAYS,0,0,0,0,owner,(HMENU)102,NULL,NULL);
+    ListView_SetExtendedListViewStyle(grid,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER);
+    SetWindowTheme(grid,L"DarkMode_Explorer",NULL);
+    ListView_SetBkColor(grid,panel);ListView_SetTextBkColor(grid,panel);ListView_SetTextColor(grid,white);
+    SendMessageW(grid,WM_SETFONT,(WPARAM)font(16,0),0);
+    int widths[]={280,85,90,118,92,122,98};
+    for(int i=0;i<7;i++){
+        LVCOLUMNW col={.mask=LVCF_FMT|LVCF_TEXT|LVCF_WIDTH,.fmt=i?LVCFMT_RIGHT:LVCFMT_LEFT,.cx=widths[i],.pszText=(LPWSTR)headers[i]};
+        ListView_InsertColumn(grid,i,&col);
+    }
+    SetWindowSubclass(grid,listProc,1,0);
+}
+static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+    static BOOL minimized;
+    if(trayRestart&&msg==trayRestart&&inTray){if(!addTray())restoreTray();return 0;}
+    switch(msg){
+    case TRAY_EVENT:trayEvent(lp);return 0;
+    case WM_DEVICECHANGE:scanned=FALSE;page=0;if(view==DISKS)PostMessageW(hwnd,WM_COMMAND,RESCAN,0);return 0;
+    case WM_MOUSEWHEEL:
+        if(view==HISTORY){scrollSamples(-(GET_WHEEL_DELTA_WPARAM(wp)/120)*((LOWORD(wp)&MK_SHIFT)?1:15));return 0;}
+        break;
+    case WM_LBUTTONDOWN:
+        if(view==HISTORY&&samples&&HIWORD(lp)>=graphTop()-10&&HIWORD(lp)<=graphTop()+graphHeight()+14){
+            dragging=TRUE;SetCapture(hwnd);selectX((short)LOWORD(lp));return 0;
+        }
+        break;
+    case WM_MOUSEMOVE:if(dragging){selectX((short)LOWORD(lp));return 0;}break;
+    case WM_CAPTURECHANGED:dragging=FALSE;break;
+    case WM_LBUTTONUP:if(dragging){dragging=FALSE;ReleaseCapture();return 0;}break;
+    case WM_CREATE:window=hwnd;createControls(hwnd);return 0;
+    case WM_GETMINMAXINFO:{
+        MINMAXINFO *mi=(void*)lp;mi->ptMinTrackSize=(POINT){880,650};return 0;
+    }
+    case WM_SIZE:
+        dropBuffer();
+        if(wp==SIZE_MINIMIZED){
+            minimized=TRUE;KillTimer(hwnd,1);if(!recording)releaseGpu();if(view==TASKS && !paused)freeRows();
+            if(hideToTray&&!inTray&&addTray()){inTray=TRUE;ShowWindow(hwnd,SW_HIDE);}
+        }else{
+            w=LOWORD(lp);h=HIWORD(lp);layout();
+            if(minimized&&started&&!paused){resetSamples();impactTime=0;ownCpu=NAN;sample();arm();}
+            minimized=FALSE;InvalidateRect(hwnd,NULL,FALSE);
+        }
+        return 0;
+    case WM_ERASEBKGND:return 1;
+    case WM_PAINT:paint(hwnd);return 0;
+    case WM_TIMER:
+        if(wp==1)sample();
+        if(wp==2&&recording&&!paused){
+            recordPoint();
+            if(!inTray&&!IsIconic(hwnd)&&view==HISTORY){measureSelf(seconds());InvalidateRect(hwnd,NULL,FALSE);}
+        }
+        return 0;
+    case WM_CTLCOLOREDIT:SetTextColor((HDC)wp,white);SetBkColor((HDC)wp,panel);return (LRESULT)panelBrush;
+    case WM_COMMAND:
+        if((HWND)lp==intervalEdit)return 0;
+        if((HWND)lp==searchBox&&HIWORD(wp)==EN_CHANGE){filterRows();InvalidateRect(hwnd,NULL,FALSE);}
+        else if(HIWORD(wp)==BN_CLICKED)command(LOWORD(wp));
+        return 0;
+    case WM_NOTIFY:{
+        NMHDR *note=(void*)lp;
+        if(note->hwndFrom!=grid)break;
+        if(note->code==LVN_GETDISPINFOW)cell((void*)lp);
+        if(note->code==LVN_ITEMCHANGED)EnableWindow(endButton,selection()!=NULL);
+        if(note->code==LVN_COLUMNCLICK){
+            int c=((NMLISTVIEW*)lp)->iSubItem;
+            if(c<0||c>6)return 0;
+            sortDir=sortCol==c?-sortDir:c? -1:1;sortCol=c;
+            filterRows();
+            InvalidateRect(ListView_GetHeader(grid),NULL,FALSE);
+        }
+        return 0;
+    }
+    case WM_DRAWITEM:{
+        DRAWITEMSTRUCT *d=(void*)lp;int id=d->CtlID;
+        BOOL active=id==view||(id==OVERVIEW&&(view==RAM||view==CORES||view==DISKS))||(id==TRAY&&hideToTray)||(id==RECORD&&recording);
+        COLORREF c=id==RAM?purple:id==DISKS?blue:active||id==CORES?mint:(d->itemState&ODS_DISABLED)?dim:id==END_TASK?RGB(255,152,152):white;
+        HDC dc=d->hDC;RECT r=d->rcItem;
+        fill(dc,0,0,r.right,r.bottom,active||id>=APPLY||id==RAM||id==DISKS||id==CORES||(d->itemState&ODS_SELECTED)?line:panel);
+        WCHAR title[64];GetWindowTextW(d->hwndItem,title,COUNT(title));
+        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,c);SelectObject(dc,font(14,1));
+        DrawTextW(dc,title,-1,&r,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
+        if(d->itemState&ODS_FOCUS){InflateRect(&r,-2,-2);DrawFocusRect(dc,&r);}
+        return TRUE;
+    }
+    case WM_DESTROY:KillTimer(hwnd,1);KillTimer(hwnd,2);removeTray();clearHistory();PostQuitMessage(0);return 0;
+    }
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+int WINAPI WinMain(HINSTANCE inst,HINSTANCE prev,LPSTR args,int show){
+    (void)prev;
+    INITCOMMONCONTROLSEX init={sizeof(init),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&init);
+    topology();openSensor();
+    MEMORYSTATUSEX m={.dwLength=sizeof(m)};GlobalMemoryStatusEx(&m);ram.total=m.ullTotalPhys/GIB;
+    WNDCLASSW cls={.lpfnWndProc=proc,.hInstance=inst,.lpszClassName=L"PulseMonitor",.hCursor=LoadCursor(NULL,IDC_ARROW),.hIcon=LoadIconW(inst,MAKEINTRESOURCEW(102))};
+    if(!RegisterClassW(&cls))return 1;
+    RECT r={0,0,1040,712},work;
+    AdjustWindowRect(&r,WS_OVERLAPPEDWINDOW,FALSE);
+    SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    int width=min(r.right-r.left,work.right-work.left),height=min(r.bottom-r.top,work.bottom-work.top);
+    window=CreateWindowW(cls.lpszClassName,L"Pulse  •  Better Task Manager",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
+        (work.left+work.right-width)/2,(work.top+work.bottom-height)/2,width,height,NULL,NULL,inst,NULL);
+    if(!window)return 2;
+    SendMessageW(window,WM_SETICON,ICON_SMALL,(LPARAM)LoadImageW(inst,MAKEINTRESOURCEW(102),IMAGE_ICON,16,16,LR_SHARED));
+    ShowWindow(window,show);
+    started=TRUE;
+    // Optional command-line settings are deliberately session-only.
+    const char *opt=strstr(args,"--ms=");
+    if(opt){
+        char *end=NULL;
+        long ms=strtol(opt+5,&end,10);
+        if(ms>=10&&ms<=60000&&(!*end||*end==' ')){interval=(int)ms;showInterval();}
+    }
+    if(strstr(args,"--record"))command(RECORD);
+    changeView(strstr(args,"--tasks")?TASKS:strstr(args,"--cores")?CORES:strstr(args,"--ram")?RAM:strstr(args,"--disks")?DISKS:OVERVIEW);
+    MSG msg;
+    while(GetMessageW(&msg,NULL,0,0)>0){
+        if(msg.message==WM_KEYDOWN&&view==SETTINGS&&msg.wParam==VK_RETURN&&msg.hwnd==intervalEdit){command(APPLY);continue;}
+        if(msg.message==WM_KEYDOWN&&msg.wParam==VK_ESCAPE){command(RETURN_VIEW);continue;}
+        if(msg.message==WM_KEYDOWN&&view==HISTORY&&(msg.wParam==VK_LEFT||msg.wParam==VK_RIGHT)){
+            scrollSamples(msg.wParam==VK_RIGHT?1:-1);continue;
+        }
+        if(msg.message==WM_KEYDOWN&&msg.wParam==VK_TAB){
+            SetFocus(GetNextDlgTabItem(window,GetFocus(),GetKeyState(VK_SHIFT)<0));continue;
+        }
+        TranslateMessage(&msg);DispatchMessageW(&msg);
+    }
+    releaseGpu();
+    if(sensor!=INVALID_HANDLE_VALUE)CloseHandle(sensor);
+    dropBuffer();DeleteObject(panelBrush);
+    for(int i=0;i<32;i++)for(int j=0;j<2;j++)if(fonts[i][j])DeleteObject(fonts[i][j]);
+    free(snapshotData);free(shown);free(current.rows);free(spare.rows);
+    return 0;
+}
+
+
+
+
+
+

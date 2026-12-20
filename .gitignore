@@ -1,0 +1,25 @@
+# Machine-specific measurements, previews and local archives
+*.csv
+*.bmp
+*.png
+/local-reports/
+/reports/
+
+# Compiled outputs and local installers
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.lib
+*.dll
+.zig-cache/
+zig-out/
+
+# Local tools and settings
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
+.env
+.env.*

@@ -1,0 +1,123 @@
+#include "pulse.c"
+#define CHECK(expr) do{if(!(expr)){fprintf(stderr,"FAILED line %d: %s\n",__LINE__,#expr);return 1;}}while(0)
+static void pump(void){
+    MSG m;
+    while(PeekMessageW(&m,NULL,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}
+    UpdateWindow(window);
+}
+static void capture(const WCHAR *name){
+    pump();
+    HDC dc=GetDC(window),mem=CreateCompatibleDC(dc);
+    BITMAPINFO b={.bmiHeader={.biSize=sizeof(BITMAPINFOHEADER),.biWidth=w,.biHeight=h,.biPlanes=1,.biBitCount=32}};
+    void *bits=NULL;
+    HBITMAP image=CreateDIBSection(dc,&b,DIB_RGB_COLORS,&bits,NULL,0);
+    HGDIOBJ old=SelectObject(mem,image);
+    draw(mem,(RECT){0,0,w,h});
+    for(HWND c=GetWindow(window,GW_CHILD);c;c=GetWindow(c,GW_HWNDNEXT)){
+        if(!IsWindowVisible(c))continue;
+        RECT rect;GetWindowRect(c,&rect);MapWindowPoints(HWND_DESKTOP,window,(POINT*)&rect,2);
+        int saved=SaveDC(mem);
+        SetViewportOrgEx(mem,rect.left,rect.top,NULL);
+        SendMessageW(c,WM_PRINT,(WPARAM)mem,PRF_CLIENT|PRF_NONCLIENT|PRF_CHILDREN|PRF_ERASEBKGND);
+        RestoreDC(mem,saved);
+    }
+    GdiFlush();
+    DWORD offset=sizeof(BITMAPFILEHEADER)+sizeof(BITMAPINFOHEADER);
+    BITMAPFILEHEADER head={.bfType=0x4d42,.bfSize=offset+4*w*h,.bfOffBits=offset};
+    FILE *f=_wfopen(name,L"wb");
+    if(f){fwrite(&head,sizeof(head),1,f);fwrite(&b.bmiHeader,sizeof(b.bmiHeader),1,f);fwrite(bits,4,w*h,f);fclose(f);}
+    SelectObject(mem,old);DeleteObject(image);DeleteDC(mem);ReleaseDC(window,dc);
+}
+int main(int argc,char **argv){
+    BOOL preview=argc==2&&!strcmp(argv[1],"--preview");
+    INITCOMMONCONTROLSEX init={sizeof(init),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&init);
+    topology();openSensor();
+    WNDCLASSW cls={.lpfnWndProc=proc,.hInstance=GetModuleHandle(NULL),.lpszClassName=L"PulseTest"};
+    CHECK(RegisterClassW(&cls));
+    window=CreateWindowW(cls.lpszClassName,L"Pulse tests",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
+        20,20,1056,751,NULL,NULL,cls.hInstance,NULL);
+    CHECK(window&&grid&&searchBox);ShowWindow(window,SW_SHOWNOACTIVATE);started=TRUE;
+    changeView(RAM);pump();Sleep(330);sample();
+    CHECK(ram.total>0&&ram.available>0&&ram.free+ram.standby==ram.available&&ram.rate>=0);
+    CHECK(fabs(ram.active+ram.modified+ram.available-ram.total)<.00001);
+    printf("RAM %.2f GiB, standby %.2f GiB\n",ram.total,ram.standby);
+    CHECK(!nv.tried);
+    if(preview)capture(L"test-ram.bmp");
+    SendMessageW(buttons[CORES],BM_CLICK,0,0);pump();Sleep(450);sample();
+    CHECK(view==CORES&&coreCount&&length==2);
+    printf("%d cores, %d threads, package %.2f C %.2f W\n",coreCount,threadCount,temp,watts);
+    for(int i=0;i<threadCount;i++)CHECK(frame(1)->load[i]>=0&&frame(1)->load[i]<=100);
+    if(energyUnit){
+        CHECK(temp>0&&watts>0);
+        for(int i=0;i<coreCount;i++)CHECK(coreWatts[i]>=0);
+    }
+    if(preview)capture(L"test-cores.bmp");
+    SendMessageW(buttons[TASKS],BM_CLICK,0,0);pump();Sleep(320);sample();pump();
+    printf("Tasks %d\n",shownCount);
+    CHECK(view==TASKS&&shownCount>0);
+    if(preview)capture(L"test-tasks.bmp");
+    WCHAR num[20];swprintf(num,20,L"%lu",GetCurrentProcessId());
+    SetWindowTextW(searchBox,num);pump();
+    int idx=0;while(idx<shownCount&&shown[idx]->pid!=GetCurrentProcessId())idx++;
+    CHECK(idx<shownCount&&shown[idx]->load>=0&&shown[idx]->bytes>0);
+    ListView_SetItemState(grid,idx,LVIS_SELECTED,LVIS_SELECTED);
+    CHECK(selection()&&selection()->pid==GetCurrentProcessId());
+    SetWindowTextW(searchBox,L"");sample();pump();
+    CHECK(selection()&&selection()->pid==GetCurrentProcessId());
+    for(int c=0;c<7;c++){
+        NMLISTVIEW sort={.hdr={grid,12,LVN_COLUMNCLICK},.iSubItem=c};
+        SendMessageW(window,WM_NOTIFY,12,(LPARAM)&sort);
+        CHECK(selection()&&selection()->pid==GetCurrentProcessId());
+        for(int i=1;i<shownCount;i++)CHECK(displayOrder(shown+i-1,shown+i)<=0);
+    }
+    SetWindowTextW(searchBox,L"none__none__none");CHECK(!selection()&&!shownCount);
+    SetWindowTextW(searchBox,L"");
+    changeView(OVERVIEW);pump();Sleep(450);sample();
+    printf("CPU %.2f%% GPU %.1f C %.1f W %.1f%%\n",cpu,nv.tempC,nv.power,nv.load);
+    CHECK(cpu>=0&&cpu<=100&&nv.tried&&snapshotData==NULL);
+    if(nv.gpu)CHECK(nv.total>0&&nv.load>=0);
+    if(preview)capture(L"test-overview.bmp");
+    int n=length;command(PAUSE);sample();CHECK(n==length&&paused);
+    command(PAUSE);CHECK(length==1&&!paused);
+    command(INTERVAL);CHECK(view==SETTINGS);
+    if(preview)capture(L"test-settings.bmp");
+    SetWindowTextW(intervalEdit,L"0.001");command(APPLY);CHECK(invalidInterval&&interval==2000);
+    SetWindowTextW(intervalEdit,L"0,1");command(APPLY);CHECK(interval==100&&view==OVERVIEW);
+    for(int j=0;j<7;j++){Sleep(110);pump();}
+    CHECK(length>=6&&isfinite(watts)&&isfinite(cpu));
+    int value=0;CHECK(parseInterval(L".01",&value)&&value==10);
+    CHECK(!parseInterval(L"61",&value)&&!parseInterval(L"3.12a",&value));
+    command(INTERVAL);command(PRESET5);CHECK(interval==5000);
+    command(INTERVAL);command(PRESET2);CHECK(interval==2000);
+    command(DISKS);pump();Sleep(360);sample();pump();
+    printf("Drives %d busy %.2f read %.3f MiB/s write %.3f MiB/s\n",diskCount,maxBusy,totalRead,totalWrite);
+    CHECK(view==DISKS&&diskCount>0&&isfinite(maxBusy)&&totalRead>=0);
+    if(preview)capture(L"test-disks.bmp");
+    command(HISTORY);command(RECORD);CHECK(recording&&samples==1);
+    Sleep(2100);pump();CHECK(samples==2);
+    command(PAUSE);recordPoint();CHECK(samples==2);
+    command(PAUSE);Sleep(2100);pump();CHECK(samples>=4);
+    scrollSamples(-2);CHECK(selectedPoint()==samples-3);
+    if(preview)capture(L"test-history.bmp");
+    command(LIVE);CHECK(selectedPoint()==samples-1);
+    command(TRAY);ShowWindow(window,SW_MINIMIZE);pump();CHECK(inTray&&!IsWindowVisible(window));
+    n=samples;Sleep(2100);pump();CHECK(samples>n);
+    restoreTray();pump();CHECK(!inTray&&!IsIconic(window)&&IsWindowVisible(window));
+    command(TRAY);command(RECORD);CHECK(!recording);
+    command(CLEAR);CHECK(!samples);
+    for(int i=0;i<3800;i++)pushPoint(1+2.*i);
+    CHECK(samples==SLOTS&&point(samples-1)->at-point(0)->at==SPAN);
+    selectX(52);CHECK(selectedPoint()==0);
+    command(CLEAR);command(OVERVIEW);
+    ShowWindow(window,SW_MINIMIZE);pump();n=length;sample();CHECK(n==length&&!offscreen);
+    ShowWindow(window,SW_RESTORE);pump();CHECK(length==1);
+    CHECK(nv.gpu==NULL||isfinite(nv.power));
+    releaseGpu();
+    if(sensor!=INVALID_HANDLE_VALUE)CloseHandle(sensor);
+    DestroyWindow(window);
+    puts("Passed");
+    return 0;
+}
+
+
+
