@@ -80,11 +80,28 @@ static BOOL readSensor(Reading id,DWORD *value){
         (void*)&requests[id],sizeof(requests[0]),&raw,sizeof(raw),&n,NULL)||n!=8)return FALSE;
     *value=(DWORD)raw;return TRUE;
 }
+#include <cpuid.h>
+static unsigned amdFamily(unsigned ebx,unsigned edx,unsigned ecx,unsigned signature){
+    if(ebx!=0x68747541||edx!=0x69746e65||ecx!=0x444d4163)return 0;
+    unsigned base=(signature>>8)&15;
+    return base==15?base+((signature>>20)&255):base;
+}
+static double thermalOffset(unsigned family,const WCHAR *brand){
+    if(family!=0x17)return 0;
+    if(wcsstr(brand,L"Ryzen 5 1600X")||wcsstr(brand,L"Ryzen 7 1700X")||wcsstr(brand,L"Ryzen 7 1800X"))return 20;
+    if(wcsstr(brand,L"Ryzen 7 2700X"))return 10;
+    if(wcsstr(brand,L"Threadripper 19")||wcsstr(brand,L"Threadripper 29"))return 27;
+    return 0;
+}
+static double tctlOffset;
 static void openSensor(void){
-    if(!wcsstr(model,L"AMD Ryzen "))return;
-    const WCHAR *allowed[]={L" 3500",L" 3600",L" 3700",L" 3800",L" 3900",L" 3950"};
-    int i=0;while(i<COUNT(allowed)&&!wcsstr(model,allowed[i]))i++;
-    if(i==COUNT(allowed))return;
+    unsigned maxLeaf,b,c,d,signature,x,y,z;
+    __cpuid(0,maxLeaf,b,c,d);
+    if(!maxLeaf)return;
+    __cpuid(1,signature,x,y,z);
+    unsigned family=amdFamily(b,d,c,signature);
+    if(family!=0x17&&family!=0x19&&family!=0x1a)return;
+    tctlOffset=thermalOffset(family,model);
     sensor=CreateFileW(L"\\\\?\\GLOBALROOT\\Device\\PawnIO",3,3,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
     if(sensor==INVALID_HANDLE_VALUE){
         sensorStatus=GetLastError()==ERROR_ACCESS_DENIED?L"Restart Pulse as administrator":L"PawnIO driver unavailable";return;
@@ -102,6 +119,7 @@ static double temperature(void){
     DWORD raw;
     if(!readSensor(TEMP,&raw))return NAN;
     double t=(raw>>21)*0.125-((raw&0x80000)||(raw&0x30000)==0x30000?49:0);
+    t-=tctlOffset;
     return t>0&&t<125?t:NAN;
 }
 static double power(int i,double now,Energy *energy){
@@ -128,52 +146,7 @@ static void sampleCores(double *loads,double now,BOOL hardware,Times *previous,E
         if(prev){values[i]=power(i,now,energy);SetThreadAffinityMask(GetCurrentThread(),prev);}
     }
 }
-// Bind NVML only when the overview is first requested.
-typedef struct {unsigned load,mem;} Util;
-typedef struct {uint64_t total,free,used;} Video;
-typedef int (*GetUint)(void*,unsigned*);
-typedef int (*GetIndexed)(void*,unsigned,unsigned*);
-typedef struct {
-    BOOL tried; HMODULE dll; void *gpu; int (*shutdown)(void);
-    int (*util)(void*,Util*);int (*memory)(void*,Video*);
-    GetUint watts,fan; GetIndexed temp,clock;
-    WCHAR name[128];double load,used,total,power,tempC,mhz,rpmPct;
-} GpuData;
-static GpuData nv;
-static void initGpu(void){
-    nv.tried=TRUE;
-    wcscpy(nv.name,L"NVIDIA sensor unavailable");
-    HMODULE h=LoadLibraryExW(L"nvml.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if(!h)return;
-    nv.dll=h;
-    #define NV(name) (void*)GetProcAddress(h,"nvml" name)
-    int (*init)(void)=NV("Init_v2");
-    int (*get)(unsigned,void**)=NV("DeviceGetHandleByIndex_v2");
-    int (*name)(void*,char*,unsigned)=NV("DeviceGetName");
-    if(!init||!get||init())return;
-    nv.shutdown=NV("Shutdown");
-    if(get(0,&nv.gpu)){nv.gpu=NULL;return;}
-    char buf[128]={0};
-    if(name&&!name(nv.gpu,buf,128))MultiByteToWideChar(CP_UTF8,0,buf,-1,nv.name,128);
-    nv.util=NV("DeviceGetUtilizationRates");nv.memory=NV("DeviceGetMemoryInfo");
-    nv.watts=NV("DeviceGetPowerUsage");nv.temp=NV("DeviceGetTemperature");
-    nv.clock=NV("DeviceGetClockInfo");nv.fan=NV("DeviceGetFanSpeed");
-    #undef NV
-}
-static void queryGpu(BOOL gpu,BOOL memory,GpuData *result){
-    if(!nv.tried)initGpu();
-    result->load=result->used=result->total=result->power=result->tempC=result->mhz=result->rpmPct=NAN;
-    if(!nv.gpu)return;
-    Util u; Video v; unsigned x;
-    if(gpu&&nv.util&&!nv.util(nv.gpu,&u))result->load=u.load;
-    if(memory&&nv.memory&&!nv.memory(nv.gpu,&v)&&v.total){result->used=v.used/GIB;result->total=v.total/GIB;}
-    if(!gpu)return;
-    if(nv.watts&&!nv.watts(nv.gpu,&x))result->power=x/1000.;
-    if(nv.temp&&!nv.temp(nv.gpu,0,&x))result->tempC=x;
-    if(nv.clock&&!nv.clock(nv.gpu,0,&x))result->mhz=x;
-    if(nv.fan&&!nv.fan(nv.gpu,&x))result->rpmPct=x;
-}
-static void readGpu(void){queryGpu(TRUE,TRUE,&nv);}
+#include "gpu.h"
 typedef struct {double total,available,standby,free,modified,active,commit,limit,rate,low;} MemoryData;
 static MemoryData ram;
 static DWORD previousPages;
@@ -220,11 +193,4 @@ static void measureSelf(double now){
     }
     threadTicks=main;
     ownTicks=t;impactTime=now;
-}
-
-static void releaseGpu(void){
-    if(nv.shutdown)nv.shutdown();
-    if(nv.dll)FreeLibrary(nv.dll);
-    // Keep the last display values when minimized while paused.
-    nv.dll=NULL;nv.shutdown=NULL;nv.gpu=NULL;nv.tried=FALSE;
 }

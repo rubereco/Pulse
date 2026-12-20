@@ -1,6 +1,7 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
+#define COBJMACROS
 #define UNICODE
 #define _UNICODE
 
@@ -487,7 +488,7 @@ static void command(int id){
         break;
     case GUIDE:
         MessageBoxW(window,L"CPU load is busy time across logical processors. CPU details groups threads by core. Ryzen reports shared package temperature and energy per core. Watts are averages between readings. Dashes indicate missing or warming sensors.\n\n"
-        L"GPU metrics come from the first NVIDIA card. Fan percentage is requested speed. Component power excludes other parts of the PC.\n\n"
+        L"Pulse uses one GPU, preferring NVIDIA, then AMD Radeon. Driver support determines available metrics. Fan is a percentage of maximum speed. Component power excludes other parts of the PC.\n\n"
         L"RAM details shows physical memory and commit. Windows can reuse standby pages. Modified pages need a write before reuse. Commit tracks memory promised against the system limit. Page reads include mapped files and game assets.\n\n"
         L"Tasks shows working sets as MiB and as a percentage of usable RAM. Shared pages can count more than once. I/O includes files, devices and networks.\n\n"
         L"Core and Thread show where Pulse ran at the last footer redraw. Windows can move it between updates. Total CPU measures Pulse across all logical processors. Main thread shows monitoring thread time against one processor. No tick means no CPU time was credited. Ctrl+B opens the execution benchmark. Pause suspends live monitoring and history.",L"Pulse  •  Sensor guide",MB_OK);break;

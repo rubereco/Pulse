@@ -77,6 +77,27 @@ static int replayHistory(void){
     diskCount=savedDisks;adaptive=TRUE;return 0;
 }
 int main(int argc,char **argv){
+    unsigned vendorB=0x68747541,vendorD=0x69746e65,vendorC=0x444d4163;
+    CHECK(amdFamily(vendorB,vendorD,vendorC,0x00800f00)==0x17);
+    CHECK(amdFamily(vendorB,vendorD,vendorC,0x00a00f00)==0x19);
+    CHECK(amdFamily(vendorB,vendorD,vendorC,0x00b00f00)==0x1a);
+    CHECK(!amdFamily(0,vendorD,vendorC,0x00b00f00));
+    CHECK(thermalOffset(0x17,L"AMD Ryzen 7 2700X")==10);
+    CHECK(thermalOffset(0x19,L"AMD Ryzen 7 5800X")==0);
+    AdlLog adlFixture={.sensor={[1]={1,2300},[8]={1,52},[15]={1,0},[19]={1,42},[23]={1,76},[73]={1,92}}};
+    GpuData gpuFixture={0};
+    decodeRadeon(&adlFixture,&gpuFixture);
+    CHECK(gpuFixture.mhz==2300&&gpuFixture.tempC==52&&gpuFixture.rpmPct==0&&gpuFixture.load==42&&gpuFixture.power==92);
+    adlFixture.sensor[73].supported=0;adlFixture.sensor[19].value=101;adlFixture.sensor[8].supported=0;
+    decodeRadeon(&adlFixture,&gpuFixture);
+    CHECK(gpuFixture.power==76&&!isfinite(gpuFixture.load)&&!isfinite(gpuFixture.tempC));
+    if(argc==2&&!strcmp(argv[1],"--windows-gpu")){
+        windowsGpu(TRUE,TRUE,&gpuFixture);Sleep(1200);windowsGpu(TRUE,TRUE,&gpuFixture);
+        printf("Windows GPU %ls %.2f%% %.2f of %.2f GiB\n",nv.name,gpuFixture.load,gpuFixture.used,gpuFixture.total);
+        releaseGpu();
+        CHECK(isfinite(gpuFixture.load)&&gpuFixture.used>=0&&gpuFixture.total>0);
+        return 0;
+    }
     BOOL preview=argc==2&&!strcmp(argv[1],"--preview");
     BOOL timelinePreview=argc==2&&!strcmp(argv[1],"--timeline-preview");
     BOOL modePreview=argc==2&&!strcmp(argv[1],"--modes-preview");

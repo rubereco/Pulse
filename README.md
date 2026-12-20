@@ -1,10 +1,14 @@
 # Pulse
 
-Launch Pulse.exe on x64 Windows. Pulse is a native Win32 program written in C. The compiler and .NET are unnecessary at runtime. The executable contains its AMD sensor module. It needs no separate monitoring application. The signed PawnIO system driver is required for CPU temperature and power. Standard Windows metrics continue working without it.
+**[Download Pulse.exe for Windows 10 and 11 x64](https://github.com/rubereco/Pulse/releases/latest/download/Pulse.exe)** · [Release notes and SHA-256](https://github.com/rubereco/Pulse/releases/latest)
+
+Save and open Pulse.exe. No installer is needed. The executable is unsigned, so Windows may show a publisher warning. To check your download, compare the output of `Get-FileHash .\Pulse.exe` with the release notes.
+
+Pulse is a native Win32 program written in C. The compiler and .NET are unnecessary at runtime. The executable contains its AMD sensor module. It needs no separate monitoring application. The signed PawnIO system driver is required for CPU temperature and power. Standard Windows metrics continue working without it.
 
 ## Repository contents
 
-Git tracks the source, tests, build and benchmark scripts, icon and signed AMD module. Benchmark CSVs, screen captures, local reports, installers and compiled executables stay local. Run build.cmd to create Pulse.exe.
+Git tracks the source, tests, build and benchmark scripts, icon and signed AMD module. Benchmark CSVs, screen captures, local reports and installers stay local. Portable builds are distributed through GitHub Releases. Run build.cmd to create Pulse.exe.
 
 ## Refresh, tray and history
 
@@ -46,7 +50,7 @@ Load and activity graphs use 0–100%. Temperatures use 0–125 °C. Power, thro
 
 CPU load, energy-based watts, page-ins and disk throughput use differences between consecutive samples. Instantaneous readings such as temperature can miss a spike between samples. Dashes indicate missing or disabled data or a counter waiting for a second reading. Changing the interval or selection resets rate counters without erasing earlier points. Disk numbers reflect the Windows disk IDs at capture time.
 
-These switches control history only. An open live view still reads the metrics it displays. While minimized, live updates stop altogether. Disable both GPU and VRAM to avoid background NVIDIA calls, and disable Cores to skip per-core polling. For the lowest overhead, stop recording before minimizing.
+These switches control history only. An open live view still reads the metrics it displays. While minimized, live updates stop altogether. Disable both GPU and VRAM to avoid background graphics driver calls, and disable Cores to skip per-core polling. For the lowest overhead, stop recording before minimizing.
 
 ### Execution modes and CPU readings
 
@@ -108,7 +112,7 @@ These are short desktop measurements with separate launches and six seconds of w
 
 ## Native build
 
-The earlier .NET source is in previous/. Run previous\build.cmd to create previous\Pulse.exe. Its build scripts reference the same signed module under vendor/. The new executable uses a reusable chart buffer and two process snapshots. With recording off, only the active view polls its sensors. Switching views starts new graphs. With recording off, leaving Performance shuts down the NVML session and releases the application reference to the library. NVIDIA components may remain resident until exit. Minimizing releases the chart drawing surface and suspends live work. No working-set trimming is used.
+The earlier .NET source is in previous/. Run previous\build.cmd to create previous\Pulse.exe. Its build scripts reference the same signed module under vendor/. The new executable uses a reusable chart buffer and two process snapshots. With recording off, only the active view polls its sensors. Switching views starts new graphs. With recording off, leaving Performance closes the graphics sensor session and releases the application reference to the library. NVIDIA components may remain resident until exit. Minimizing releases the chart drawing surface and suspends live work. No working-set trimming is used.
 
 ## Monitoring
 
@@ -119,7 +123,10 @@ The earlier .NET source is in previous/. Run previous\build.cmd to create previo
 
 ## Hardware
 
-Tested on a Ryzen 7 3800X with 8 physical cores and 16 logical processors, and a GeForce RTX 2070. CPU power and temperature support targets Ryzen 3000 Matisse desktop models. Thread charts support one Windows processor group. GPU readings use the first NVIDIA card via the driver NVML library in the Windows system directory. Neither watt reading measures total wall power.
+- **CPU** — Utilization works through Windows. Thread charts cover one processor group (up to 64 logical processors). Pulse checks AMD processor families 17h, 19h and 1Ah for temperature and energy sensors via [PawnIO](https://github.com/namazso/PawnIO.Modules/blob/0.2.11/AMDFamily17.p). Older Ryzen models use [model-specific temperature offsets](https://github.com/torvalds/linux/blob/master/drivers/hwmon/k10temp.c). Readings depend on the hardware and driver.
+- **GPU** — Pulse monitors one adapter. It tries the first accessible NVIDIA device via [NVML](https://docs.nvidia.com/deploy/nvml-api/latest/nvml-api-reference.html), then the present Radeon adapter with the most dedicated memory reported by [AMD ADL](https://gpuopen-librariesandsdks.github.io/adl/group__ADAPTERMAINAPI.html). Radeon watts use board power when available, otherwise chip power. Neither CPU nor GPU watts measure wall power.
+- **Windows fallback** — Missing GPU load and dedicated memory readings use Windows performance counters about once per second when available. Load shows the busiest engine. Without a vendor API, Pulse chooses the AMD or NVIDIA adapter with the most dedicated memory. Shared system memory is excluded. Unavailable readings show a dash.
+- **Test coverage** — Ryzen 7 3800X and GeForce RTX 2070 on real hardware, including the Windows fallback. Radeon decoding and additional AMD family IDs have simulated tests. Other models remain unverified.
 
 For supported Ryzen sensors, download the signed installer linked under Third-party components, install PawnIO once, then restart Pulse. If Pulse reports access denied, use Run as administrator. To remove the driver, close Pulse and uninstall PawnIO in Windows Installed apps. Other applications may also use that driver.
 
@@ -129,6 +136,7 @@ The source is in native/. Close Pulse before rebuilding. The build scripts use Z
 
     .\build.cmd
     .\test.cmd
+    .\PulseTest.exe --windows-gpu
     .\benchmark.ps1 -Seconds 15
 
 Tests verify live counters, CPU grouping, memory accounting, sorting, filtering, process selection, refresh controls and minimization. The end-task action is deliberately excluded. Inspect the printed live readings for hardware availability. The benchmark opens five instances sequentially, with six seconds of warmup each. Leave them in the initial view. benchmark.csv records elapsed time, SHA-256, process CPU time and memory sampled once per second.
@@ -138,7 +146,7 @@ Machine CPU is process CPU time divided by wall time and logical processor count
 ## Third-party components
 
 - [PawnIO Setup 2.2.0](https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0), unmodified signed installer. SHA-256 1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032.
-- [PawnIO.Modules 0.2.11](https://github.com/namazso/PawnIO.Modules/tree/0.2.11), signed AMDFamily17.bin from the [LibreHardwareMonitor resource directory](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/master/LibreHardwareMonitorLib/Resources/PawnIo). See vendor/COPYING and vendor/README. The module can be replaced and re-embedded with build.cmd. Module SHA-256 DAE74615761B78BDF064DFB3E136252DDCC6FC727D88F14738D0E5800D427A91.
+- [PawnIO.Modules 0.2.11](https://github.com/namazso/PawnIO.Modules/tree/0.2.11), signed AMDFamily17.bin from the [LibreHardwareMonitor resource directory](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/master/LibreHardwareMonitorLib/Resources/PawnIo). Copyright © 2025 namazso, LGPL 2.1 or later. See vendor/COPYING and vendor/README. The module can be replaced and re-embedded with build.cmd. Module SHA-256 DAE74615761B78BDF064DFB3E136252DDCC6FC727D88F14738D0E5800D427A91.
 
 ## RAM details
 
