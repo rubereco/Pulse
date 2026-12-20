@@ -58,6 +58,12 @@ static int replayHistory(void){
                 int factor=1000/ms;
                 CHECK(samples==5400+1500*2+300*factor);
                 CHECK(point(0)->weight==factor&&point(5400)->weight==factor/2);
+                HistoryGraph columnTest={0};
+                prepareChart(&columnTest,THREAD_LOAD,0,200);
+                CHECK(columnTest.bins&&columnTest.peak==9);
+                rangeView=1;CHECK(traceValue(point(0),THREAD_LOAD,0)==0);
+                rangeView=2;CHECK(traceValue(point(0),DISK_ACTIVE,0)==factor-1);
+                rangeView=0;free(columnTest.bins);
                 CHECK(point(samples-1)->weight==1&&displayPoint(point(0))->temp==(factor-1)*.5);
                 rangeView=1;CHECK(displayPoint(point(0))->temp==0&&displayPoint(point(0))->drives[2].busy==0);
                 rangeView=2;CHECK(displayPoint(point(0))->temp==factor-1&&displayPoint(point(0))->cores[0]==factor-1);
@@ -72,6 +78,7 @@ static int replayHistory(void){
 }
 int main(int argc,char **argv){
     BOOL preview=argc==2&&!strcmp(argv[1],"--preview");
+    BOOL timelinePreview=argc==2&&!strcmp(argv[1],"--timeline-preview");
     BOOL modePreview=argc==2&&!strcmp(argv[1],"--modes-preview");
     INITCOMMONCONTROLSEX init={sizeof(init),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&init);
     topology();findLowCpus();
@@ -241,7 +248,7 @@ int main(int argc,char **argv){
     CHECK(!replayHistory());
     command(SETTINGS);command(ADAPT);CHECK(!adaptive);
     command(ADAPT);CHECK(adaptive);
-    batchSeconds=5;period=1;interval=500;
+    batchSeconds=5;period=1;interval=500;showInterval();
     command(OVERVIEW);command(RECORD);CHECK(recording&&samples==1);
     int reads=historyReads;
     double start=seconds();
@@ -254,7 +261,41 @@ int main(int argc,char **argv){
         command(SETTINGS);capture(L"local-reports/test-batch-settings.bmp");
         command(HISTORY);capture(L"local-reports/test-batch-history.bmp");
     }
+    DriveLabel firstDisk=driveLabels[point(10)->drives[0].id];
+    Drive replacement=drives[0];
+    wcscpy(replacement.name,L"Test replacement");
+    CHECK(driveKey(&replacement)!=point(10)->drives[0].id);
+    CHECK(!wcscmp(firstDisk.name,driveLabels[point(10)->drives[0].id].name));
+    command(HISTORY);pump();
+    CHECK(samples>=11&&chartCount==7);
+    CHECK(isfinite(point(10)->physical)&&point(10)->physical>0);
+    CHECK(fabs(point(10)->cached-point(10)->standby-point(10)->modified)<.001);
+    if(nv.gpu)CHECK(point(10)->videoTotal>0);
+    if(timelinePreview)capture(L"local-reports/history-summary.bmp");
+    command(H_CPU);pump();
+    CHECK(chartCount>=2+min(8,coreCount)*2);
+    RECT chart=charts[3].rect;
+    CHECK(startScrub((chart.left+chart.right)/2,chart.bottom));
+    ReleaseCapture();pump();
+    CHECK(selectedPoint()>0&&selectedPoint()<samples-1);
+    int target=selectedPoint();
+    if(timelinePreview)capture(L"local-reports/history-cores.bmp");
+    command(H_DISK);pump();CHECK(selectedPoint()==target&&chartCount==1+4*min(diskCount,3));
+    CHECK(!isnan(traceValue(point(target),DISK_ACTIVE,point(target)->drives[0].id)));
+    CHECK(isnan(traceValue(point(target),DISK_ACTIVE,9999)));
+    if(timelinePreview)capture(L"local-reports/history-disks.bmp");
+    command(H_RAM);pump();CHECK(selectedPoint()==target&&chartCount==14);
+    if(timelinePreview)capture(L"local-reports/history-memory.bmp");
+    command(H_GPU);pump();CHECK(selectedPoint()==target&&chartCount==8);
+    if(timelinePreview)capture(L"local-reports/history-gpu.bmp");
+    command(RANGES);pump();CHECK(rangeView==1&&selectedPoint()==target);
+    command(RANGES);pump();CHECK(rangeView==2&&selectedPoint()==target);
+    if(timelinePreview){
+        SetWindowPos(window,NULL,0,0,880,650,SWP_NOZORDER|SWP_NOMOVE);
+        command(H_CPU);capture(L"local-reports/history-small.bmp");
+    }
     command(RECORD);command(CLEAR);command(OVERVIEW);
+    CHECK(!samples&&!labelCount&&!chartCount&&!charts[0].bins);
     ShowWindow(window,SW_MINIMIZE);pump();n=length;sample();CHECK(n==length&&!offscreen);
     ShowWindow(window,SW_RESTORE);pump();CHECK(length==1);
     CHECK(nv.gpu==NULL||isfinite(nv.power));

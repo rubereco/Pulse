@@ -21,11 +21,23 @@ static void resetHistoryCounters(void){
 static int captureInterval(void){
     return inTray||IsIconic(window)?period*1000:interval;
 }
+static int driveKey(Drive *d){
+    for(int i=0;i<labelCount;i++){
+        DriveLabel *l=&driveLabels[i];
+        if(l->number==d->id&&!wcscmp(l->name,d->name)&&!wcscmp(l->letters,d->letters)&&
+           (l->size==d->size||(isnan(l->size)&&isnan(d->size))))return i;
+    }
+    if(labelCount==COUNT(driveLabels))return -1-d->id;
+    DriveLabel *l=&driveLabels[labelCount];
+    l->number=d->id;l->size=d->size;
+    wcscpy(l->name,d->name);wcscpy(l->letters,d->letters);
+    return labelCount++;
+}
 static void recordDrives(PointSample *s,double now){
     readDrives(now); // readDrives caches the live poll for this timestamp.
     for(int i=0;i<s->count;i++){
         Drive *d=drives+i;
-        s->drives[i]=(DiskReading){d->busy,d->read,d->write,d->valid?d->queue:NAN,d->id};
+        s->drives[i]=(DiskReading){d->busy,d->read,d->write,d->valid?d->queue:NAN,driveKey(d)};
     }
     s->busy=maxBusy;s->read=totalRead;s->write=totalWrite;
 }
@@ -72,6 +84,8 @@ static void capturePoint(double now,int live,const double *loads){
             m=ram;recordedPages=previousPages;recordedPageTime=pageTime;
         }
         else queryMemory(now,&m,&recordedPages,&recordedPageTime);
+        s->physical=m.total;s->active=m.active;s->cached=m.standby+m.modified;
+        s->committedPct=m.limit>0?100*m.commit/m.limit:NAN;
         s->ram=m.total-m.available;s->available=m.available;s->standby=m.standby;
         s->modified=m.modified;s->free=m.free;s->commit=m.commit;s->limit=m.limit;s->rate=m.rate;
     }
@@ -79,7 +93,7 @@ static void capturePoint(double now,int live,const double *loads){
         if(live!=OVERVIEW&&hardware)queryGpu(mask&GPU_LOG,mask&VRAM_LOG,&storedGpu);
         GpuData *g=live==OVERVIEW?&nv:&storedGpu;
         if(mask&GPU_LOG){s->gpu=g->load;s->gtemp=g->tempC;s->gpower=g->power;s->clock=g->mhz;s->fan=g->rpmPct;}
-        if(mask&VRAM_LOG)s->vram=g->used;
+        if(mask&VRAM_LOG){s->vram=g->used;s->videoTotal=g->total;}
     }
     if(mask&DISK_LOG)recordDrives(s,now);
     if(temporary)s->sampleMs=(float)((seconds()-now)*1000);

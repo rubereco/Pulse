@@ -5,6 +5,11 @@
 #define HISTORY_BUDGET (16u*1024*1024)
 #define RAW_CAP 98304
 #define TIER_CAP 8192
+// A session-local key separates drives even when Windows reuses a disk number.
+typedef struct {int number;WCHAR name[128],letters[84];double size;} DriveLabel;
+static DriveLabel driveLabels[128];
+static int labelCount;
+static unsigned historyRevision;
 typedef struct {float busy,read,write,queue;int id;} DiskReading;
 typedef struct PointSample PointSample;
 struct PointSample {
@@ -15,8 +20,9 @@ struct PointSample {
     float sampleMs;
     union {
         struct {float cpu,gpu,temp,gtemp,power,gpower,ram,vram,read,write,busy,clock,fan;
-                float available,standby,modified,free,commit,limit,rate;};
-        float values[20];
+                float available,standby,modified,free,commit,limit,rate;
+                float active,cached,physical,videoTotal,committedPct;};
+        float values[25];
     };
     float *cores;
     DiskReading *drives;
@@ -30,7 +36,7 @@ static double cursor,sessionAt,batchAt;
 static unsigned historyReads;
 static BOOL budgetReached;
 static size_t historyBytes;
-#define INDEX_BYTES (sizeof(recent)+sizeof(middle)+sizeof(older))
+#define INDEX_BYTES (sizeof(recent)+sizeof(middle)+sizeof(older)+sizeof(driveLabels))
 static PointSample *atIndex(Queue *q,int i){return q->data[(q->head+i)%q->cap];}
 static PointSample *point(int i){
     for(int k=0;k<3;k++){
@@ -70,6 +76,7 @@ static PointSample *popFront(Queue *q){
     q->head=(q->head+1)%q->cap;q->n--;return s;
 }
 static void discardFirst(void){
+    historyRevision++;
     for(int k=0;k<3;k++)if(tiers[k].n){
         disposePoint(popFront(&tiers[k]));
         if(samples)samples--;else pending--;
@@ -182,6 +189,7 @@ static void ageTier(int from,double cutoff,int hz){
     }
 }
 static void publishBatch(double now){
+    historyRevision++;
     samples+=pending;pending=0;batchAt=now;
     while(samples&&now-point(0)->at>SPAN)discardFirst();
     if(adaptive){
@@ -203,5 +211,6 @@ static void emptyQueues(void){
     while(samples+pending)discardFirst();
     releaseSpare();
     for(int k=0;k<3;k++)tiers[k].head=0;
+    historyRevision++;labelCount=0;memset(driveLabels,0,sizeof(driveLabels));
     budgetReached=FALSE;cursor=batchAt=0;detailPage=rangeView=0;
 }

@@ -21,6 +21,18 @@ Git tracks the source, tests, build and benchmark scripts, icon and signed AMD m
 - The rolling buffer (up to two hours) is held in process memory. To rewind, open History, drag the chart, or scroll about 30 seconds at a time. Shift + scroll or the left and right arrow keys step by one sample. Latest returns to live tracking. Switch detail tabs to inspect the same timestamp. Clear removes all points and starts a fresh buffer if still recording.
 - Use `--ms=100` for 0.1 seconds, `--disks` for the disk view, or `--history-seconds=5` for the minimized interval. Use `--full-history` to turn off adaptive grouping. Other flags include `--record`, `--no-history`, `--light` (CPU and RAM only), and `--no-tray`. Benchmark mode ignores and never saves user preferences.
 
+### Reading the history graphs
+
+All five History pages use the same timeline. Drag any plot, use the left and right arrow keys to step between readings, or click Latest. Switching pages keeps the selection. Use Average to cycle through minimum and maximum values for adaptive buckets. A gap means that metric was unavailable or recording was interrupted.
+
+- Summary shows processor and graphics temperatures, loads and watts, GPU clock and fan, physical and video memory use and overall disk activity.
+- Cores shows up to eight physical cores at a time with thread load graphs and per-core power. Package temperature and power apply to the entire CPU. Next cycles through additional cores.
+- GPU has separate graphs for load, temperature, power, clock, fan and dedicated memory.
+- Memory shows in-use, modified, standby, free, available and cached memory, usable capacity, commit metrics and page reads. Available low is the minimum over retained history.
+- Disks shows three physical drives per page with their recorded model, drive letters and capacity. Each drive has separate activity, read, write and queue graphs. Next cycles through additional drives. A change to a drive’s number, name, size or letters starts a separate trace.
+
+Load and activity graphs use 0–100%. Temperatures use 0–125 °C. Power, throughput, queue depth, clock and page read plots scale independently to their observed peaks. Use the displayed values for exact comparisons. The graph cache is released when leaving History or minimizing Pulse. Recording settings control what is available to rewind.
+
 ### Recording groups
 
 | Setting | History data |

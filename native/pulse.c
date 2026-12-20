@@ -9,6 +9,7 @@
 #include <shlwapi.h>
 #include <uxtheme.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <wchar.h>
 #include "metrics.h"
@@ -340,16 +341,16 @@ static void layout(void){
     place(RECORD,settings?w-183:w-160,settings?265:83,136,35,settings||timeline);
     place(ADAPT,w-183,314,136,33,settings);
     place(BATCH,502,314,114,33,settings);
-    place(RANGES,577,h-247,115,33,timeline);
+    place(RANGES,577,126,115,33,timeline);
     place(TRAY,w-183,493,136,35,settings);
     place(LIVE,w-308,83,73,35,timeline);place(CLEAR,w-231,83,67,35,timeline);
     int segment=(w-82)/6;
     for(int i=0;i<6;i++)place(LOG_CPU+i,44+i*segment,380,segment-7,35,settings);
     for(int i=0;i<5;i++){
         place(FREQ1+i,153+i*68,314,62,33,settings);
-        place(H_SUM+i,25+i*110,h-247,103,33,timeline);
+        place(H_SUM+i,25+i*110,126,103,33,timeline);
     }
-    place(H_NEXT,w-150,h-247,125,33,timeline&&(detailMode==1||detailMode==4));
+    place(H_NEXT,w-150,126,125,33,timeline&&samples&&((detailMode==1&&coreCount>8)||(detailMode==4&&point(selectedPoint())->count>3)));
     MoveWindow(intervalEdit,44,170,114,32,TRUE);
     ShowWindow(intervalEdit,settings?SW_SHOWNA:SW_HIDE);
     MoveWindow(searchBox,115,86,220,28,TRUE);
@@ -376,6 +377,7 @@ static void showInterval(void){
 }
 static void changeView(int next){
     if(next==SETTINGS && view!=SETTINGS&&view!=EXEC_PAGE&&view!=BENCH)returnView=view;
+    if(view==HISTORY&&next!=HISTORY)releaseCharts();
     if(view==TASKS&&next!=TASKS)freeRows();
     if(next!=OVERVIEW&&!gpuRecording())releaseGpu();
     if(pending)publishBatch(seconds());
@@ -480,7 +482,7 @@ static void command(int id){
         recording=!recording;emptySelection=FALSE;changeRecording();break;
     case TRAY:
         hideToTray=!hideToTray;savePreferences();updateOptions();break;
-    case CLEAR:clearHistory();updateOptions();if(recording)recordPoint();break;
+    case CLEAR:clearHistory();releaseCharts();updateOptions();if(recording)recordPoint();layout();break;
     case LIVE:cursor=0;break;
     case RESCAN:changeView(DISKS);break;
     case PAUSE:
@@ -597,9 +599,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }
         break;
     case WM_LBUTTONDOWN:
-        if(view==HISTORY&&samples&&HIWORD(lp)>=graphTop()-10&&HIWORD(lp)<=graphTop()+graphHeight()+14){
-            dragging=TRUE;SetCapture(hwnd);selectX((short)LOWORD(lp));return 0;
-        }
+        if(view==HISTORY&&samples&&startScrub((short)LOWORD(lp),(short)HIWORD(lp)))return 0;
         break;
     case WM_MOUSEMOVE:if(dragging){selectX((short)LOWORD(lp));return 0;}break;
     case WM_CAPTURECHANGED:dragging=FALSE;break;
@@ -611,7 +611,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_SIZE:
         dropBuffer();
         if(wp==SIZE_MINIMIZED){
-            minimized=TRUE;lastHardware=0;if(pending)publishBatch(seconds());KillTimer(hwnd,1);if(!gpuRecording())releaseGpu();if(view==TASKS && !paused)freeRows();
+            releaseCharts();minimized=TRUE;lastHardware=0;if(pending)publishBatch(seconds());KillTimer(hwnd,1);if(!gpuRecording())releaseGpu();if(view==TASKS && !paused)freeRows();
             if(hideToTray&&!inTray&&addTray()){inTray=TRUE;ShowWindow(hwnd,SW_HIDE);}
             arm();
         }else{
@@ -665,7 +665,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(d->itemState&ODS_FOCUS){InflateRect(&r,-2,-2);DrawFocusRect(dc,&r);}
         return TRUE;
     }
-    case WM_DESTROY:closeTarget();KillTimer(hwnd,1);KillTimer(hwnd,2);removeTray();clearHistory();PostQuitMessage(0);return 0;
+    case WM_DESTROY:releaseCharts();closeTarget();KillTimer(hwnd,1);KillTimer(hwnd,2);removeTray();clearHistory();PostQuitMessage(0);return 0;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
