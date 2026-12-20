@@ -31,14 +31,14 @@ static void settingsView(HDC dc){
     label(dc,44,138,w-90,17,mint,0,L"Live refresh");
     label(dc,170,176,85,15,dim,0,L"seconds");
     label(dc,44,212,w-88,14,invalidInterval?gold:dim,0,invalidInterval?
-        L"Enter 0.01 to 60 seconds with up to three decimal places.":L"Screen updates only. Faster refresh uses more CPU. Hardware sensors update at most four times a second.");
+        L"Enter 0.01 to 60 seconds with up to three decimal places.":L"History follows live refresh. Hardware readings can repeat below 0.25 s. Batches stay in RAM.");
     card(dc,24,254,w-48,208);
     label(dc,44,267,w-230,18,blue,0,L"Session history");
-    label(dc,44,291,w-230,13,dim,0,recording?L"Starts automatically with Pulse. Last two hours in RAM, including tray time.":L"Recording disabled. Start recording to enable automatic recording on launch.");
-    label(dc,44,320,154,15,white,0,L"Record every");
+    label(dc,44,291,w-230,13,dim,0,recording?L"Up to 2 hours or 16 MiB. Adaptive groups older readings after 5 and 30 minutes.":L"Recording disabled. Start recording to enable automatic recording on launch.");
+    label(dc,44,320,106,15,white,0,L"In tray every");
     label(dc,44,355,w-90,14,dim,0,L"Include in history");
     label(dc,44,426,w-88,14,emptySelection?gold:dim,0,emptySelection?
-        L"Keep at least one group or stop recording.":L"Cores adds per-thread usage and per-core power. Disable GPU and VRAM to avoid GPU polling in the tray.");
+        L"Keep at least one group or stop recording.":L"Batch sets when readings appear in History. Adaptive keeps averages, minima and maxima.");
     card(dc,24,474,w-48,75);
     label(dc,44,485,w-230,17,purple,0,L"Minimize to tray");
     label(dc,44,513,w-230,14,dim,0,L"Click the tray icon to restore. Right-click for Exit. Closing the window always clears history.");
@@ -81,18 +81,23 @@ static double chartValue(PointSample *s,int chart,int k){
     default:return k?s->gtemp:s->temp;
     }
 }
+static PointSample *displayPoint(PointSample *s){
+    static DisplayScratch scratch;
+    return summarize(s,&scratch);
+}
 static void timelineView(HDC dc){
     label(dc,24,84,255,23,white,0,L"Session history");
-    label(dc,260,92,w-580,14,dim,0,recording?(paused?L"Paused":L"Recording every %d s"):L"Recording off",period);
+    label(dc,260,92,w-580,14,dim,0,recording?(paused?L"Paused":L"%d ms  ·  Batch %d s"):L"Recording off",interval,batchSeconds);
     if(!samples){
         card(dc,24,135,w-48,175);
         label(dc,50,160,w-100,20,white,0,L"No samples yet");
-        label(dc,50,201,w-100,15,dim,0,L"Turn recording on to keep the last two hours, even in the tray. Pause stops all recording.");
+        label(dc,50,201,w-100,15,dim,0,L"Turn recording on to keep up to two hours, including tray time. Pause stops all recording.");
         label(dc,50,231,w-100,15,dim,0,L"History stays in memory and disappears when you exit Pulse.");
         return;
     }
     int selected=selectedPoint(),top=graphTop(),gh=graphHeight();
-    PointSample *s=point(selected);
+    DisplayScratch selectedData;
+    PointSample *entry=point(selected),*s=summarize(entry,&selectedData);
     card(dc,24,135,w-48,gh+100);
     int chart=detailMode;
     if(!chart&&!(s->groups&(CPU_LOG|GPU_LOG)))
@@ -100,22 +105,22 @@ static void timelineView(HDC dc){
     const WCHAR *series[][2]={{L"CPU",L"GPU"},{L"Mean",L"Peak thread"},{L"Load",L"Fan"},
         {L"RAM",L"Standby"},{L"Busiest disk",L""},{L"RAM",L"Disk"},{L"VRAM",L""}};
     double scale=chart==6?fmax(nv.total,1):chart?100:125;
-    if(chart==6)for(int i=0;i<samples;i++)scale=fmax(scale,point(i)->vram);
+    if(chart==6)for(int i=0;i<samples;i++)scale=fmax(scale,displayPoint(point(i))->vram);
     for(int k=0;k<2;k++)if(*series[chart][k])
         label(dc,46+k*206,149,205,16,k?blue:mint,0,L"●  %ls   %ls",series[chart][k],
             number(chartValue(s,chart,k),1,chart==6?L" GiB":chart?L"%":L" °C"));
-    label(dc,462,149,w-506,17,white,1,L"%ls   %02d:%02d:%02d",cursor?L"Selected":L"Latest",s->time.wHour,s->time.wMinute,s->time.wSecond);
+    label(dc,462,149,w-506,17,white,1,L"%ls   %02d:%02d:%02d.%03d",cursor?L"Selected":L"Latest",entry->time.wHour,entry->time.wMinute,entry->time.wSecond,entry->time.wMilliseconds);
     for(int i=0;i<=4;i++)fill(dc,52,top+i*gh/4,w-104,1,line);
     for(int i=0;i<=8;i++)fill(dc,52+i*(w-104)/8,top,1,gh,line);
     SelectObject(dc,GetStockObject(DC_PEN));SelectObject(dc,GetStockObject(DC_BRUSH));
-    int marker=mapX(s->at);
+    int marker=mapX(entry->at);
     fill(dc,marker,top,2,gh,dim);
     for(int k=0;k<2;k++){
         COLORREF c=k?blue:mint;SetDCPenColor(dc,c);SetDCBrushColor(dc,c);
         BOOL connected=FALSE;
         for(int i=0;i<samples;i++){
             PointSample *v=point(i);
-            double t=chartValue(v,chart,k);
+            double t=chartValue(displayPoint(v),chart,k);
             if(!isfinite(t)){connected=FALSE;continue;}
 
             int x=mapX(v->at),y=top+gh-(int)(gh*fmin(scale,fmax(t,0))/scale);
@@ -179,5 +184,5 @@ static void timelineView(HDC dc){
         label(dc,x,y+20,col-24,17,white,0,L"%ls",number(values[i],1,i<2?L"%":i==3||i==7?L" MiB/s":i==2||i==6?L" GiB":L" W"));
     }
     }
-    label(dc,28,h-68,w-50,13,dim,0,L"Drag on the graph or scroll to inspect readings. Hold Shift to step one sample. Latest returns to live tracking.");
+    label(dc,28,h-68,w-50,13,dim,0,L"%d points   ·   %d reading(s) here   ·   %.2f MiB   ·   %ls",samples,entry->weight,(historyBytes+INDEX_BYTES)/MIB,budgetReached?L"Memory limit reached. Oldest points expire first.":L"Shift + scroll steps through points. Click Average to see extremes.");
 }

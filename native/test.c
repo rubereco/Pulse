@@ -28,6 +28,48 @@ static void capture(const WCHAR *name){
     if(f){fwrite(&head,sizeof(head),1,f);fwrite(&b.bmiHeader,sizeof(b.bmiHeader),1,f);fwrite(bits,4,w*h,f);fclose(f);}
     SelectObject(mem,old);DeleteObject(image);DeleteDC(mem);ReleaseDC(window,dc);
 }
+// Feed known timestamps through the production buffer without polling hardware.
+// This exercises the age thresholds and budget independently of GUI timer jitter.
+static int replayHistory(void){
+    int savedDisks=diskCount;diskCount=3;mask=ALL_LOG;
+    for(int ms=500;ms>=100;ms-=400){
+        for(int mode=0;mode<2;mode++){
+            clearHistory();adaptive=mode;
+            double begin=seconds();
+            int rows=7200000/ms;
+            for(int i=0;i<rows;i++){
+                double t=1000.+i*ms/1000.;
+                PointSample *s=pushPoint(t);CHECK(s);
+                s->cadence=ms;s->temp=i%10;s->power=i%10;s->gtemp=90-s->temp;
+                for(int j=0;j<threadCount+coreCount;j++)s->cores[j]=s->temp;
+                for(int j=0;j<3;j++)s->drives[j]=(DiskReading){s->temp,1,2,3,j};
+                if((i+1)%(5000/ms)==0)publishBatch(t+.001);
+                CHECK(historyBytes+INDEX_BYTES<=HISTORY_BUDGET);
+            }
+            publishBatch(8200.);
+            printf("Replay %d ms adaptive %d | %d input, %d points, %.3f MiB, %.1f s retained, %.1f ms replay\n",
+                ms,mode,rows,samples,(historyBytes+INDEX_BYTES)/MIB,8200-point(0)->at,1000*(seconds()-begin));
+            CHECK(!pending&&samples>0);
+            for(int i=1;i<samples;i++)CHECK(point(i)->at>point(i-1)->at);
+            if(!mode){
+                CHECK(ms==100?budgetReached&&samples<rows:samples==rows);
+                CHECK(point(0)->weight==1);
+            }else{
+                int factor=1000/ms;
+                CHECK(samples==5400+1500*2+300*factor);
+                CHECK(point(0)->weight==factor&&point(5400)->weight==factor/2);
+                CHECK(point(samples-1)->weight==1&&displayPoint(point(0))->temp==(factor-1)*.5);
+                rangeView=1;CHECK(displayPoint(point(0))->temp==0&&displayPoint(point(0))->drives[2].busy==0);
+                rangeView=2;CHECK(displayPoint(point(0))->temp==factor-1&&displayPoint(point(0))->cores[0]==factor-1);
+                CHECK(displayPoint(point(0))->gtemp==90);rangeView=0;
+                int seen=0;for(int i=0;i<samples;i++)seen+=point(i)->weight;
+                CHECK(seen==rows);
+            }
+        }
+    }
+    clearHistory();CHECK(!historyBytes&&!pending&&!samples);
+    diskCount=savedDisks;adaptive=TRUE;return 0;
+}
 int main(int argc,char **argv){
     BOOL preview=argc==2&&!strcmp(argv[1],"--preview");
     BOOL modePreview=argc==2&&!strcmp(argv[1],"--modes-preview");
@@ -38,6 +80,7 @@ int main(int argc,char **argv){
     CHECK(wcsstr(currentPlacement(),L"Thread "));
     printf("History payload: %zu fixed bytes, %zu bytes per disk, %zu bytes for core data\n",
         sizeof(PointSample),sizeof(DiskReading),sizeof(float)*(threadCount+coreCount));
+    if(argc==2&&!strcmp(argv[1],"--replay"))return replayHistory();
     printf("Eligible low-ranked processors: %ls\n",lowList);
     DWORD_PTR original,system;
     CHECK(GetProcessAffinityMask(GetCurrentProcess(),&original,&system));
@@ -77,18 +120,18 @@ int main(int argc,char **argv){
         measured,b.at-a.at,b.cycles-a.cycles,percentCpu(measured,b.at-a.at,threadCount),100./threadCount);
     CHECK(measured>0&&measured<1100*(b.at-a.at)&&b.cycles>a.cycles);
     openSensor();
-    CHECK(recording&&hideToTray&&period==5&&mask==ALL_LOG);
+    CHECK(recording&&hideToTray&&period==1&&batchSeconds==5&&adaptive&&mask==ALL_LOG);
     // Exercise persistence without reading or overwriting the user's settings.
     WCHAR key[100];swprintf(key,COUNT(key),L"Software\\PulseTest-%lu-%llu",GetCurrentProcessId(),GetTickCount64());
     settingsKey=key;
-    interval=175;period=10;mask=GPU_LOG|DISK_LOG;recording=hideToTray=FALSE;
+    interval=175;period=10;batchSeconds=30;adaptive=FALSE;mask=GPU_LOG|DISK_LOG;recording=hideToTray=FALSE;
     CHECK(applyMode(LOW_PRIORITY));savePreferences();CHECK(!saveFailed);
     CHECK(applyMode(STANDARD));
-    interval=2000;mask=ALL_LOG;period=5;recording=hideToTray=TRUE;loadPreferences();
-    CHECK(interval==175&&mask==(GPU_LOG|DISK_LOG)&&period==10&&!recording&&!hideToTray);
+    interval=2000;mask=ALL_LOG;period=5;adaptive=TRUE;batchSeconds=5;recording=hideToTray=TRUE;loadPreferences();
+    CHECK(interval==175&&mask==(GPU_LOG|DISK_LOG)&&period==10&&batchSeconds==30&&!adaptive&&!recording&&!hideToTray);
     CHECK(execution==LOW_PRIORITY&&applyMode(STANDARD));
     CHECK(RegDeleteKeyW(HKEY_CURRENT_USER,key)==ERROR_SUCCESS);
-    temporary=TRUE;interval=2000;mask=ALL_LOG;period=5;recording=hideToTray=TRUE;
+    temporary=TRUE;adaptive=TRUE;batchSeconds=5;interval=2000;mask=ALL_LOG;period=5;recording=hideToTray=TRUE;
     WNDCLASSW cls={.lpfnWndProc=proc,.hInstance=GetModuleHandle(NULL),.lpszClassName=L"PulseTest"};
     CHECK(RegisterClassW(&cls));
     window=CreateWindowW(cls.lpszClassName,L"Pulse tests",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
@@ -168,7 +211,7 @@ int main(int argc,char **argv){
     printf("Drives %d busy %.2f read %.3f MiB/s write %.3f MiB/s\n",diskCount,maxBusy,totalRead,totalWrite);
     CHECK(view==DISKS&&diskCount>0&&isfinite(maxBusy)&&totalRead>=0);
     if(preview)capture(L"test-disks.bmp");
-    command(FREQ2);command(HISTORY);command(RECORD);CHECK(recording&&samples==1);
+    command(FREQ2);batchSeconds=1;command(HISTORY);command(RECORD);CHECK(recording&&samples==1);
     Sleep(2100);pump();CHECK(samples==2);
     CHECK(isfinite(point(1)->cpu)&&isfinite(point(1)->cores[0])&&point(1)->available>0&&point(1)->read>=0);
     command(PAUSE);recordPoint();CHECK(samples==2);
@@ -191,10 +234,27 @@ int main(int argc,char **argv){
     CHECK(mask==(CPU_LOG|RAM_LOG)&&!isfinite(last->gpu)&&!last->cores&&!last->drives&&last->ram>0&&!nv.tried);
     command(RECORD);
     command(CLEAR);CHECK(!samples);
-    for(int i=0;i<7400;i++)pushPoint(1.+i);
-    CHECK(samples==SLOTS&&point(samples-1)->at-point(0)->at==SPAN);
+    for(int i=0;i<7400;i++){pushPoint(1.+i);publishBatch(1.+i);}
+    CHECK(samples==SPAN+1&&point(samples-1)->at-point(0)->at==SPAN);
     selectX(52);CHECK(selectedPoint()==0);
     command(CLEAR);command(OVERVIEW);
+    CHECK(!replayHistory());
+    command(SETTINGS);command(ADAPT);CHECK(!adaptive);
+    command(ADAPT);CHECK(adaptive);
+    batchSeconds=5;period=1;interval=500;
+    command(OVERVIEW);command(RECORD);CHECK(recording&&samples==1);
+    int reads=historyReads;
+    double start=seconds();
+    while(historyReads<(unsigned)reads+10&&seconds()-start<7){Sleep(10);pump();}
+    CHECK(historyReads==(unsigned)reads+10&&samples==11&&pending==0);
+    printf("500 ms batch: %d new readings, %.3f s\n",samples-1,seconds()-start);
+    CHECK(fabs(point(10)->cpu-cpu)<.001);
+    if(isfinite(nv.load))CHECK(fabs(point(10)->gpu-nv.load)<.001);
+    if(modePreview){
+        command(SETTINGS);capture(L"local-reports/test-batch-settings.bmp");
+        command(HISTORY);capture(L"local-reports/test-batch-history.bmp");
+    }
+    command(RECORD);command(CLEAR);command(OVERVIEW);
     ShowWindow(window,SW_MINIMIZE);pump();n=length;sample();CHECK(n==length&&!offscreen);
     ShowWindow(window,SW_RESTORE);pump();CHECK(length==1);
     CHECK(nv.gpu==NULL||isfinite(nv.power));
