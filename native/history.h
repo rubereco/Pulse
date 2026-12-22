@@ -45,9 +45,12 @@ static PointSample *point(int i){
     }
     return NULL;
 }
+// The pending tail is already in the same queue and safe to read on the UI thread.
+static int chartSamples(void){return samples+pending;}
 static int selectedPoint(void){
-    if(!cursor||samples<2)return samples-1;
-    int a=0,b=samples-1;
+    int n=chartSamples();
+    if(!cursor||n<2)return n-1;
+    int a=0,b=n-1;
     while(a<b){
         int mid=(a+b)/2;
         if(point(mid)->at<cursor)a=mid+1;else b=mid;

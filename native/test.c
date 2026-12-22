@@ -59,7 +59,7 @@ static int replayHistory(void){
                 CHECK(samples==5400+1500*2+300*factor);
                 CHECK(point(0)->weight==factor&&point(5400)->weight==factor/2);
                 HistoryGraph columnTest={0};
-                prepareChart(&columnTest,THREAD_LOAD,0,200);
+                visibleRange();prepareChart(&columnTest,THREAD_LOAD,0,200);
                 CHECK(columnTest.bins&&columnTest.peak==9);
                 rangeView=1;CHECK(traceValue(point(0),THREAD_LOAD,0)==0);
                 rangeView=2;CHECK(traceValue(point(0),DISK_ACTIVE,0)==factor-1);
@@ -224,11 +224,14 @@ int main(int argc,char **argv){
     CHECK(fabs(ram.active+ram.modified+ram.available-ram.total)<.00001);
     printf("RAM %.2f GiB, standby %.2f GiB\n",ram.total,ram.standby);
     CHECK(!nv.tried);
+    pump();CHECK(!IsWindowVisible(buttons[ZOOM30])&&!IsWindowVisible(buttons[LATEST])&&!IsWindowVisible(buttons[CLEAR]));
+    if(timelinePreview)capture(L"local-reports/unrecorded.bmp");
+    CHECK(chartCount==14&&!startScrub(charts[0].rect.left,charts[0].rect.top));
     if(preview)capture(L"test-ram.bmp");
-    SendMessageW(buttons[CORES],BM_CLICK,0,0);pump();Sleep(450);sample();
+    SendMessageW(buttons[H_CPU],BM_CLICK,0,0);pump();Sleep(450);sample();
     CHECK(view==CORES&&coreCount&&length==2);
     printf("%d cores, %d threads, package %.2f C %.2f W\n",coreCount,threadCount,temp,watts);
-    for(int i=0;i<threadCount;i++)CHECK(frame(1)->load[i]>=0&&frame(1)->load[i]<=100);
+    for(int i=0;i<threadCount;i++)CHECK(frame(1)->cores[i]>=0&&frame(1)->cores[i]<=100);
     if(energyUnit){
         CHECK(temp>0&&watts>0);
         for(int i=0;i<coreCount;i++)CHECK(coreWatts[i]>=0);
@@ -275,7 +278,7 @@ int main(int argc,char **argv){
     printf("Drives %d busy %.2f read %.3f MiB/s write %.3f MiB/s\n",diskCount,maxBusy,totalRead,totalWrite);
     CHECK(view==DISKS&&diskCount>0&&isfinite(maxBusy)&&totalRead>=0);
     if(preview)capture(L"test-disks.bmp");
-    command(FREQ2);batchSeconds=1;command(HISTORY);command(RECORD);CHECK(recording&&samples==1);
+    command(FREQ2);batchSeconds=1;command(RECORD);CHECK(recording&&samples==1);
     Sleep(2100);pump();CHECK(samples==2);
     CHECK(isfinite(point(1)->cpu)&&isfinite(point(1)->cores[0])&&point(1)->available>0&&point(1)->read>=0);
     command(PAUSE);recordPoint();CHECK(samples==2);
@@ -288,7 +291,8 @@ int main(int argc,char **argv){
         command(H_DISK);capture(L"test-log-disks.bmp");
         command(H_SUM);
     }
-    command(LIVE);CHECK(selectedPoint()==samples-1);
+    command(LATEST);CHECK(view==sections[detailMode]&&selectedPoint()==samples-1);
+    command(H_SUM);command(LATEST);
     ShowWindow(window,SW_MINIMIZE);pump();CHECK(inTray&&!IsWindowVisible(window));
     n=samples;Sleep(2100);pump();CHECK(samples>n);
     restoreTray();pump();CHECK(!inTray&&!IsIconic(window)&&IsWindowVisible(window));
@@ -314,7 +318,7 @@ int main(int argc,char **argv){
     int trayEnd=samples+pending;
     double trayTime=sessionAt;
     Sleep(180);restoreTray();pump();
-    CHECK(samples==trayEnd&&!pending&&firstTick==2);
+    CHECK(samples==trayEnd&&!pending&&firstTick==1);
     double until=seconds()+.7;
     while(sessionAt==trayTime&&seconds()<until){Sleep(5);pump();}
     printf("Early restore interval %.3f s, first timer %llu\n",sessionAt-trayTime,(unsigned long long)firstTick);
@@ -340,7 +344,7 @@ int main(int argc,char **argv){
     Sleep(1050);pump();Sleep(650);restoreTray();pump();
     CHECK(!point(samples-1)->gap&&isfinite(point(samples-1)->cpu));
     CHECK(!energyUnit||isfinite(point(samples-1)->power));
-    command(HISTORY);
+    command(H_RAM);
     interval=2000;period=2;batchSeconds=1;
     command(TRAY);command(RECORD);CHECK(!recording);
     command(LOG_GPU);command(LOG_VRAM);command(LOG_CORE);command(LOG_DISK);command(RECORD);
@@ -350,30 +354,66 @@ int main(int argc,char **argv){
     command(CLEAR);CHECK(!samples);
     for(int i=0;i<7400;i++){pushPoint(1.+i);publishBatch(1.+i);}
     CHECK(samples==SPAN+1&&point(samples-1)->at-point(0)->at==SPAN);
+    for(int z=0;z<COUNT(spans);z++){
+        command(ZOOM30+z);visibleRange();
+        CHECK(lastVisible==samples-1);
+        CHECK(lastVisible-firstVisible==(spans[z]?spans[z]:SPAN));
+    }
+    command(ZOOM30);cursor=point(300)->at;visibleRange();
+    CHECK(firstVisible==285&&lastVisible==315);
+    scrollSamples(-1);visibleRange();CHECK(firstVisible==285&&lastVisible==315);
+    command(LATEST);visibleRange();CHECK(!cursor&&lastVisible==samples-1);
+    command(ZOOM_ALL);visibleRange();
     selectX(52);CHECK(selectedPoint()==0);
     command(CLEAR);command(OVERVIEW);
     CHECK(!replayHistory());
     command(SETTINGS);command(ADAPT);CHECK(!adaptive);
     command(ADAPT);CHECK(adaptive);
     batchSeconds=5;period=1;interval=500;showInterval();
-    command(OVERVIEW);command(RECORD);CHECK(recording&&samples==1);
+    command(OVERVIEW);command(ZOOM60);command(RECORD);CHECK(recording&&samples==1);
+    CHECK(IsWindowVisible(buttons[ZOOM30])&&IsWindowVisible(buttons[LATEST]));
     int reads=historyReads;
     double start=seconds();
-    while(historyReads<(unsigned)reads+10&&seconds()-start<7){Sleep(10);pump();}
+    BOOL sawTail=FALSE;
+    while(historyReads<(unsigned)reads+10&&seconds()-start<7){
+        Sleep(10);pump();
+        if(pending){
+            if(!sawTail){
+                int before=pending;
+                command(H_GPU);pump();CHECK(pending==before&&chartCount==8);
+                command(H_SUM);pump();CHECK(pending==before&&chartCount==7);
+            }
+            sawTail=TRUE;
+            CHECK(lastVisible==samples+pending-1&&selectedPoint()==lastVisible);
+            CHECK(charts[0].last==lastVisible);
+        }
+    }
+    CHECK(sawTail);
     CHECK(historyReads==(unsigned)reads+10&&samples==11&&pending==0);
     printf("500 ms batch: %d new readings, %.3f s\n",samples-1,seconds()-start);
     CHECK(fabs(point(10)->cpu-cpu)<.001);
     if(isfinite(nv.load))CHECK(fabs(point(10)->gpu-nv.load)<.001);
+    pump();CHECK(chartCount==7&&IsWindowVisible(buttons[LATEST]));
+    if(timelinePreview)capture(L"local-reports/live-summary.bmp");
+    RECT livePlot=charts[0].rect;
+    CHECK(startScrub((livePlot.left+livePlot.right)/2,livePlot.top));
+    ReleaseCapture();pump();
+    CHECK(view==OVERVIEW&&zoom==1&&selectedPoint()>0&&selectedPoint()<samples-1);
+    command(ZOOM_ALL);command(LATEST);pump();CHECK(view==OVERVIEW&&!cursor);
+    command(H_GPU);pump();CHECK(view==H_GPU&&chartCount==8);
+    if(timelinePreview)capture(L"local-reports/live-gpu.bmp");
+    command(LATEST);pump();CHECK(detailMode==2);
+    command(H_SUM);pump();
     if(modePreview){
         command(SETTINGS);capture(L"local-reports/test-batch-settings.bmp");
-        command(HISTORY);capture(L"local-reports/test-batch-history.bmp");
+        command(OVERVIEW);capture(L"local-reports/test-batch-history.bmp");
     }
     DriveLabel firstDisk=driveLabels[point(10)->drives[0].id];
     Drive replacement=drives[0];
     wcscpy(replacement.name,L"Test replacement");
     CHECK(driveKey(&replacement)!=point(10)->drives[0].id);
     CHECK(!wcscmp(firstDisk.name,driveLabels[point(10)->drives[0].id].name));
-    command(HISTORY);pump();
+    command(LATEST);pump();
     CHECK(samples>=11&&chartCount==7);
     CHECK(isfinite(point(10)->physical)&&point(10)->physical>0);
     CHECK(fabs(point(10)->cached-point(10)->standby-point(10)->modified)<.001);
@@ -401,8 +441,10 @@ int main(int argc,char **argv){
         SetWindowPos(window,NULL,0,0,880,650,SWP_NOZORDER|SWP_NOMOVE);
         command(H_CPU);capture(L"local-reports/history-small.bmp");
     }
-    command(RECORD);command(CLEAR);command(OVERVIEW);
-    CHECK(!samples&&!labelCount&&!chartCount&&!charts[0].bins);
+    int retained=chartSamples();
+    command(RECORD);pump();CHECK(!recording&&!cursor&&chartSamples()==retained&&!IsWindowVisible(buttons[ZOOM_ALL]));
+    command(CLEAR);command(OVERVIEW);
+    CHECK(!samples&&!labelCount&&!charts[0].bins);
     ShowWindow(window,SW_MINIMIZE);pump();n=length;sample();CHECK(n==length&&!offscreen);
     ShowWindow(window,SW_RESTORE);pump();CHECK(length==1);
     CHECK(nv.gpu==NULL||isfinite(nv.power));

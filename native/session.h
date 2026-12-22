@@ -40,6 +40,12 @@ static int driveKey(Drive *d){
     wcscpy(l->name,d->name);wcscpy(l->letters,d->letters);
     return labelCount++;
 }
+static void setMemory(PointSample *s,MemoryData m){
+    s->physical=m.total;s->active=m.active;s->cached=m.standby+m.modified;
+    s->committedPct=m.limit>0?100*m.commit/m.limit:NAN;
+    s->ram=m.total-m.available;s->available=m.available;s->standby=m.standby;
+    s->modified=m.modified;s->free=m.free;s->commit=m.commit;s->limit=m.limit;s->rate=m.rate;
+}
 static void recordDrives(PointSample *s,double now){
     readDrives(now); // readDrives caches the live poll for this timestamp.
     for(int i=0;i<s->count;i++){
@@ -91,14 +97,11 @@ static void capturePoint(double now,int live,const double *loads){
             m=ram;recordedPages=previousPages;recordedPageTime=pageTime;
         }
         else queryMemory(now,&m,&recordedPages,&recordedPageTime);
-        s->physical=m.total;s->active=m.active;s->cached=m.standby+m.modified;
-        s->committedPct=m.limit>0?100*m.commit/m.limit:NAN;
-        s->ram=m.total-m.available;s->available=m.available;s->standby=m.standby;
-        s->modified=m.modified;s->free=m.free;s->commit=m.commit;s->limit=m.limit;s->rate=m.rate;
+        setMemory(s,m);
     }
     if(mask&(GPU_LOG|VRAM_LOG)){
-        if(live!=OVERVIEW&&hardware)queryGpu(mask&GPU_LOG,mask&VRAM_LOG,&storedGpu);
-        GpuData *g=live==OVERVIEW?&nv:&storedGpu;
+        if(live!=OVERVIEW&&live!=H_GPU&&hardware)queryGpu(mask&GPU_LOG,mask&VRAM_LOG,&storedGpu);
+        GpuData *g=(live==OVERVIEW||live==H_GPU)?&nv:&storedGpu;
         if(mask&GPU_LOG){s->gpu=g->load;s->gtemp=g->tempC;s->gpower=g->power;s->clock=g->mhz;s->fan=g->rpmPct;}
         if(mask&VRAM_LOG){s->vram=g->used;s->videoTotal=g->total;}
     }

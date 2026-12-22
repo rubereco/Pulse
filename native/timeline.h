@@ -5,7 +5,7 @@
 enum { THREAD_LOAD=100,CORE_POWER,DISK_ACTIVE,DISK_READ,DISK_WRITE,DISK_QUEUE,MEAN_LOAD,PEAK_LOAD };
 typedef struct {float low,high,last;int state;} Column;
 typedef struct {
-    int field,key,width,range;
+    int field,key,width,range,first,last;
     unsigned revision;
     Column *bins;
     float peak;
@@ -47,42 +47,72 @@ static double traceValue(PointSample *s,int field,int key){
 }
 static int graphTop(void){return 204;}
 static int graphHeight(void){return max(34,min(112,(h-508)/3));}
+static const int spans[]={30,60,300,900,3600,0};
+static int zoom=1,firstVisible,lastVisible;
+static double dragStart,dragEnd,windowEnd;
+static int windowZoom=-1;
+static void visibleRange(void){
+    firstVisible=0;lastVisible=chartSamples()-1;
+    if(!chartSamples()||!spans[zoom]){windowZoom=-1;return;}
+    // Keep an older selection visible when stepping outside the latest window.
+    double span=spans[zoom],end=point(chartSamples()-1)->at;
+    double at=point(selectedPoint())->at;
+    if(cursor&&windowZoom==zoom&&at>=windowEnd-span&&at<=windowEnd)end=fmin(end,windowEnd);
+    else if(at<end-span)end=fmax(point(0)->at+span,at+span*.5);
+    windowEnd=end;windowZoom=zoom;
+    int a=0,b=chartSamples()-1;
+    while(a<b){
+        int mid=(a+b)/2;
+        if(point(mid)->at<end-span)a=mid+1;else b=mid;
+    }
+    firstVisible=a;b=chartSamples()-1;
+    while(a<b){
+        int mid=(a+b+1)/2;
+        if(point(mid)->at>end)b=mid-1;else a=mid;
+    }
+    lastVisible=a;
+}
 static double fractionAt(double at){
-    double left=point(0)->at,span=point(samples-1)->at-left;
+    double left=point(firstVisible)->at,span=point(lastVisible)->at-left;
     return span>0?(at-left)/span:1;
 }
 static void selectX(int x){
-    if(samples<2)return;
+    if(chartSamples()<2)return;
     int width=dragging?dragWidth:w-104,left=dragging?dragLeft:52;
     double f=fmin(1,fmax(0,(x-left)/(double)max(1,width)));
-    cursor=f==1?0:point(0)->at+f*(point(samples-1)->at-point(0)->at);
+    double a=dragging?dragStart:point(0)->at,b=dragging?dragEnd:point(chartSamples()-1)->at;
+    double at=a+f*(b-a);
+    cursor=at>=point(chartSamples()-1)->at?0:fmax(point(0)->at,at);
     InvalidateRect(window,NULL,FALSE);
 }
 static BOOL startScrub(int x,int y){
+    if(!recording||chartSamples()<2)return FALSE;
     for(int i=0;i<chartCount;i++){
         RECT r=charts[i].rect;
         if(x>=r.left-3&&x<=r.right+3&&y>=r.top-4&&y<=r.bottom+4){
-            dragLeft=r.left;dragWidth=r.right-r.left;dragging=TRUE;
-            SetCapture(window);selectX(x);return TRUE;
+            dragLeft=r.left;dragWidth=r.right-r.left;
+            visibleRange();
+            dragStart=point(firstVisible)->at;dragEnd=point(lastVisible)->at;
+            dragging=TRUE;SetCapture(window);selectX(x);return TRUE;
         }
     }
     return FALSE;
 }
 static void scrollSamples(int offset){
-    if(!samples)return;
+    if(!chartSamples())return;
     int index=selectedPoint()+offset;
-    cursor=index>=samples-1?0:point(max(0,index))->at;
+    cursor=index>=chartSamples()-1?0:point(max(0,index))->at;
     InvalidateRect(window,NULL,FALSE);
 }
 static void prepareChart(HistoryGraph *g,int field,int key,int width){
-    if(g->bins&&g->width==width&&g->revision==historyRevision&&g->range==rangeView&&g->field==field&&g->key==key)return;
+    if(g->bins&&g->width==width&&g->revision==historyRevision&&g->first==firstVisible&&g->last==lastVisible&&g->range==rangeView&&g->field==field&&g->key==key)return;
     if(g->width!=width){free(g->bins);g->bins=NULL;}
-    g->width=width;g->range=rangeView;g->revision=historyRevision;g->field=field;g->key=key;
+    g->first=firstVisible;g->last=lastVisible;g->width=width;g->range=rangeView;g->revision=historyRevision;g->field=field;g->key=key;
     if(!g->bins)g->bins=malloc((width+1)*sizeof(Column));
     if(!g->bins)return;
     memset(g->bins,0,(width+1)*sizeof(Column));
     g->peak=0;BOOL gap=TRUE;
-    for(int i=0;i<samples;i++){
+    for(int i=firstVisible;i<=lastVisible;i++){
         PointSample *s=point(i);
         float v=traceValue(s,field,key);
         if(!isfinite(v)){gap=TRUE;continue;}
@@ -100,6 +130,32 @@ static void trace(HDC dc,int x,int y,int width,int height,int field,int key,doub
     if(width<2||height<3||chartCount>=COUNT(charts))return;
     HistoryGraph *g=charts+chartCount++;
     g->rect=(RECT){x,y,x+width,y+height};
+    if(!recording){
+        // Live graphs draw directly from the short display ring, without history bins.
+        POINT pts[1024];int n=0;
+        double start=frame(0)->data.at,span=frame(length-1)->data.at-start;
+        if(!(scale>0)){
+            scale=.001;
+            for(int i=0;i<length;i++)scale=fmax(scale,rawValue(&frame(i)->data,field,key)*1.05);
+        }
+        if(!overlay){
+            fill(dc,x,y+height,width,1,line);
+            if(height>25)fill(dc,x,y+height/2,width,1,line);
+            for(int i=0;i<=4;i++)fill(dc,x+i*width/4,y,1,height,line);
+        }
+        SelectObject(dc,GetStockObject(DC_PEN));SetDCPenColor(dc,color);
+        for(int i=0;i<length;i++){
+            PointSample *p=&frame(i)->data;
+            double v=rawValue(p,field,key);
+            if(isfinite(v))pts[n++]=(POINT){x+(int)(width*(span>0?(p->at-start)/span:1)+.5),chartY(y,height,v,scale)};
+            if(!isfinite(v)||i==length-1){
+                if(n>1)Polyline(dc,pts,n);
+                if(n==1)SetPixelV(dc,pts[0].x,pts[0].y,color);
+                n=0;
+            }
+        }
+        return;
+    }
     int steps=min(width,2048);
     prepareChart(g,field,key,steps);
     if(!g->bins)return;
@@ -147,12 +203,14 @@ static void headerGraph(HDC dc,PointSample *s){
     card(dc,24,y-34,w-48,gh+64);
     label(dc,42,y-29,185,15,mint,0,L"●  %ls   %ls",left,number(rawValue(s,a,0),1,unit));
     if(b>=0)label(dc,230,y-29,205,15,blue,0,L"●  %ls   %ls",right,number(rawValue(s,b,0),1,unit));
+    BOOL live=!recording;
     if(detailMode==3){
-        static unsigned revision;static double low;
-        if(historyRevision!=revision){
-            low=NAN;revision=historyRevision;
-            for(int i=0;i<samples;i++){
-                PointSample *v=point(i);
+        static unsigned revision;static double low;static int first,last;
+        if(live||historyRevision!=revision||first!=firstVisible||last!=lastVisible){
+            first=firstVisible;last=lastVisible;
+            low=NAN;revision=live?historyRevision-1:historyRevision;
+            for(int i=live?0:firstVisible;i<=(live?length-1:lastVisible);i++){
+                PointSample *v=live?&frame(i)->data:point(i);
                 low=fmin(low,v->low?v->low->available:v->available);
                 if(v->high&&!v->low)low=fmin(low,v->high->available);
             }
@@ -160,17 +218,21 @@ static void headerGraph(HDC dc,PointSample *s){
         label(dc,430,y-29,w-470,14,dim,1,L"Available low   %ls     Usable   %ls",sizeText(low),sizeText(s->physical));
     }else if(detailMode==1)
         label(dc,430,y-29,w-470,14,dim,1,L"Package   %ls    %ls    %ls",number(s->cpu,1,L"%"),number(s->temp,1,L" °C"),number(s->power,1,L" W"));
-    else label(dc,430,y-29,w-470,14,dim,1,L"%d points   ·   %ls",samples,budgetReached?L"Memory limit reached":L"Drag any graph to rewind");
+    else if(live)label(dc,430,y-29,w-470,14,dim,1,L"%ls",L"Current readings");
+    else label(dc,430,y-29,w-470,14,dim,1,L"%d points   ·   %ls",lastVisible-firstVisible+1,budgetReached?L"Memory limit reached":L"Drag any graph to rewind");
     trace(dc,43,y,w-86,gh,a,0,scale,mint,FALSE);
     if(b>=0)trace(dc,43,y,w-86,gh,b,0,scale,blue,TRUE);
-    label(dc,42,y+gh+4,130,13,dim,0,L"%ls",timeLabel(point(0)->time));
-    label(dc,w-172,y+gh+4,130,13,dim,1,L"%ls",timeLabel(point(samples-1)->time));
+    label(dc,42,y+gh+4,130,13,dim,0,L"%ls",timeLabel(live?frame(0)->data.time:point(firstVisible)->time));
+    label(dc,w-172,y+gh+4,130,13,dim,1,L"%ls",timeLabel(live?frame(length-1)->data.time:point(lastVisible)->time));
+    if(live){
+        label(dc,w/2-85,y+gh+4,200,13,dim,0,L"0–%ls   ·   %.1f s",number(scale,0,unit),s->at-frame(0)->data.at);return;
+    }
     int weight=point(selectedPoint())->weight;
     label(dc,w/2-95,y+gh+4,240,13,dim,0,L"0–%ls   ·   %d %ls",number(scale,0,unit),weight,weight==1?L"reading":L"readings");
 }
 static void historyCores(HDC dc,PointSample *s,int top,int height){
     if(!coreCount||!s->cores){
-        label(dc,30,top+15,w-60,16,dim,0,L"No cores recorded here. Enable Cores in Settings or choose another time.");return;
+        label(dc,30,top+15,w-60,16,dim,0,!recording?L"Core data unavailable.":L"No cores recorded here. Enable Cores in Settings or choose another time.");return;
     }
     int first=8*(detailPage%((coreCount+7)/8)),cw=(w-84)/4,ch=(height-10)/2;
     for(int i=0;i<8&&first+i<coreCount;i++){
@@ -194,7 +256,7 @@ static void historyCores(HDC dc,PointSample *s,int top,int height){
 }
 static void historyDisks(HDC dc,PointSample *s,int top,int height){
     if(!s->count){
-        label(dc,30,top+15,w-60,16,dim,0,L"No disks recorded here. Enable Disks in Settings or choose another time.");return;
+        label(dc,30,top+15,w-60,16,dim,0,!recording?L"No physical disks accessible. Check permissions and rescan.":L"No disks recorded here. Enable Disks in Settings or choose another time.");return;
     }
     int first=3*(detailPage%((s->count+2)/3)),ch=(height-16)/3;
     const WCHAR *names[]={L"Active",L"Read",L"Write",L"Queue"};
@@ -272,13 +334,23 @@ static void historyMetrics(HDC dc,PointSample *s,int top,int height,BOOL gpu){
 }
 static void timelineView(HDC dc){
     chartCount=0;
-    label(dc,24,84,211,23,white,0,L"Session history");
-    if(!samples){
+    BOOL live=!recording;
+    if(live)label(dc,24,86,w-200,19,paused?gold:mint,0,L"%ls",paused?L"Paused":L"System overview");
+    if(live?!length:!chartSamples()){
         if(IsWindowVisible(buttons[H_NEXT]))ShowWindow(buttons[H_NEXT],SW_HIDE);
-        label(dc,30,195,w-60,18,dim,0,L"No history yet. Start recording to collect samples in memory.");return;
+        label(dc,30,195,w-60,18,dim,0,paused?L"Resume to collect samples.":L"Waiting for the first reading…");return;
     }
-    PointSample *entry=point(selectedPoint()),*s=displayPoint(entry);
-    label(dc,236,89,w-552,16,mint,0,L"%ls   %ls",cursor?L"Selected":L"Latest",timeLabel(entry->time));
+    if(!live){
+        visibleRange();
+        static BOOL following=TRUE;
+        if(following!=!cursor){following=!cursor;InvalidateRect(buttons[LATEST],NULL,FALSE);}
+    }
+    PointSample *entry=live?&frame(length-1)->data:point(selectedPoint()),*s=live?entry:displayPoint(entry);
+    // A user may opt out of recording groups still visible in Performance.
+    // Use current values only at the newest edge, never at a historical cursor.
+    if(!live&&!cursor&&length&&mask!=ALL_LOG&&frame(length-1)->data.at>=entry->at)
+        s=&frame(length-1)->data;
+    if(!live)label(dc,510,89,w-750,16,cursor?gold:mint,1,L"%ls",timeLabel(entry->time));
     int pages=detailMode==1?(coreCount+7)/8:detailMode==4?(s->count+2)/3:0;
     if((pages>1)!=!!IsWindowVisible(buttons[H_NEXT]))ShowWindow(buttons[H_NEXT],pages>1?SW_SHOWNA:SW_HIDE);
     headerGraph(dc,s);
@@ -289,7 +361,10 @@ static void timelineView(HDC dc){
         case 4:historyDisks(dc,s,top,height);break;
         default:historyOverview(dc,s,top,height);break;
     }
-    label(dc,26,h-70,w-52,13,dim,0,L"%d ms live   ·   %d s batches   ·   %.2f MiB   ·   Shift + scroll or arrows step through readings.   Dashes indicate missing data.",
-        interval,batchSeconds,(historyBytes+INDEX_BYTES)/MIB);
+    int room=w-52-((view==OVERVIEW||view==CORES)&&offerSensors()?213:0);
+    if(live)label(dc,26,h-70,room,13,dim,0,L"%d ms refresh   ·   Last 60 seconds   ·   Start recording to rewind.",interval);
+    else label(dc,26,h-70,room,13,dim,0,L"%d ms refresh   ·   %.2f MiB   ·   %ls",interval,(historyBytes+INDEX_BYTES)/MIB,
+        cursor?L"Arrows step through readings. Select Latest to follow new readings.":
+        mask!=ALL_LOG?L"Only enabled groups have recorded graphs.":L"Drag a graph to rewind. Arrow keys step through readings.");
 }
 #undef FIELD

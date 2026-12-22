@@ -6,6 +6,7 @@
 #define _UNICODE
 
 #include <windows.h>
+#include <dwmapi.h>
 #include <commctrl.h>
 #include <shlwapi.h>
 #include <uxtheme.h>
@@ -18,13 +19,13 @@
 #include "execution.h"
 
 
-enum {OVERVIEW=1,TASKS,CORES,RAM,GUIDE,INTERVAL,PAUSE,NEXT,END_TASK,DISKS,HISTORY,SETTINGS,APPLY,RECORD,TRAY,RETURN_VIEW,LIVE,CLEAR,RESCAN,PRESET1,PRESET2,PRESET5,FREQ1,FREQ2,FREQ5,FREQ10,FREQ30,LOG_CPU,LOG_GPU,LOG_RAM,LOG_VRAM,LOG_DISK,LOG_CORE,H_SUM,H_CPU,H_GPU,H_RAM,H_DISK,H_NEXT,BENCH,RUN_TEST,SHORT_TEST,MID_TEST,LONG_TEST,MODE_TEST,EXEC_PAGE,MODE0,MODE1,MODE2,MODE3,MODE4,MODE5,READ_RESULTS,ADAPT,BATCH,RANGES,SENSORS,LAST};
+enum {OVERVIEW=1,TASKS,CORES,RAM,GUIDE,INTERVAL,PAUSE,NEXT,END_TASK,DISKS,SETTINGS,APPLY,RECORD,TRAY,RETURN_VIEW,LATEST,CLEAR,RESCAN,PRESET1,PRESET2,PRESET5,FREQ1,FREQ2,FREQ5,FREQ10,FREQ30,LOG_CPU,LOG_GPU,LOG_RAM,LOG_VRAM,LOG_DISK,LOG_CORE,H_SUM,H_CPU,H_GPU,H_RAM,H_DISK,H_NEXT,BENCH,RUN_TEST,SHORT_TEST,MID_TEST,LONG_TEST,MODE_TEST,EXEC_PAGE,MODE0,MODE1,MODE2,MODE3,MODE4,MODE5,READ_RESULTS,ADAPT,BATCH,RANGES,SENSORS,ZOOM30,ZOOM60,ZOOM5,ZOOM15,ZOOM60M,ZOOM_ALL,LAST};
 static HWND window,buttons[LAST];
-static int view=OVERVIEW,w,h,interval=1000,page,returnView=OVERVIEW;
+static int view=OVERVIEW,w,h,interval=1000,returnView=OVERVIEW;
 static BOOL paused,started;
 static unsigned liveSamples;
 #include "disks.h"
-static double cpu,temp,watts,usedRam;
+static double cpu,temp,watts;
 #include "session.h"
 static double lastSensors,lastBucket;
 static BOOL invalidInterval,dragging,emptySelection;
@@ -33,7 +34,28 @@ static COLORREF bg=RGB(12,16,23),panel=RGB(21,28,38),line=RGB(40,50,65),dim=RGB(
     white=RGB(238,244,255),mint=RGB(86,224,186),blue=RGB(119,180,255),purple=RGB(188,154,255),gold=RGB(245,196,117);
 static HFONT fonts[32][2];
 static HBRUSH panelBrush;
-typedef struct {double at,load[64];} Frame;
+// Keep native caption buttons, Snap layouts and resize behavior.
+static void styleTitleBar(HWND hwnd){
+    HIGHCONTRASTW contrast={.cbSize=sizeof(contrast)};
+    if(!SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0))return;
+    BOOL dark=!(contrast.dwFlags&HCF_HIGHCONTRASTON);
+    // Older Windows 10 builds used attribute 19 and lack individual color controls.
+    if(FAILED(DwmSetWindowAttribute(hwnd,DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof(dark))))
+        DwmSetWindowAttribute(hwnd,19,&dark,sizeof(dark));
+    COLORREF border=dark?line:0xffffffffu,caption=dark?bg:0xffffffffu,title=dark?mint:0xffffffffu;
+    DwmSetWindowAttribute(hwnd,DWMWA_BORDER_COLOR,&border,sizeof(border));
+    DwmSetWindowAttribute(hwnd,DWMWA_CAPTION_COLOR,&caption,sizeof(caption));
+    DwmSetWindowAttribute(hwnd,DWMWA_TEXT_COLOR,&title,sizeof(title));
+}
+static const int sections[]={OVERVIEW,CORES,H_GPU,RAM,DISKS};
+static BOOL performance(void){return view==sections[detailMode];}
+static void changeView(int next);
+static void updateOptions(void);
+// One minute of display data, independent of recording preferences.
+typedef struct {
+    PointSample data;
+    union {float cores[128];DiskReading disks[DISK_LIMIT];};
+} Frame;
 static Frame history[1024];
 static int head,length;
 static Frame *frame(int i){return &history[(head+i)&1023];}
@@ -43,7 +65,7 @@ static void resetSamples(void){
     cpu=temp=watts=NAN;
 }
 static BOOL liveView(void){
-    return view!=HISTORY&&view!=SETTINGS&&view!=EXEC_PAGE&&view!=BENCH;
+    return view!=SETTINGS&&view!=EXEC_PAGE&&view!=BENCH;
 }
 static void sampleLive(BOOL capture){
     if(!started||paused||inTray||IsIconic(window))return;
@@ -61,35 +83,50 @@ static void sampleLive(BOOL capture){
         return;
     }
     // Coalesce graph points only. Numeric CPU load still updates at the requested rate.
-    while(length&&(length==1024||now-frame(0)->at>60)){head=(head+1)&1023;length--;}
+    while(length&&(length==1024||now-frame(0)->data.at>60)){head=(head+1)&1023;length--;}
     if(!length||now-lastBucket>=.063){length++;lastBucket=now;}
-    Frame *f=frame(length-1);f->at=now;
+    Frame *f=frame(length-1);
+    PointSample *s=&f->data;
+    *s=(PointSample){.at=now,.weight=1};
+    GetLocalTime(&s->time);
+    double loads[64];
+    BOOL hardware=!lastSensors||now-lastSensors>=.25;
+    if(hardware)lastSensors=now;
     if(view==DISKS){
-        readDrives(now);
-        for(int i=0;i<diskCount;i++)f->load[i]=drives[i].busy;
+        if(!scanned)scanDrives();
+        s->drives=f->disks;s->count=diskCount;
+        recordDrives(s,now);
     }else if(view==RAM){
-        memoryDetails(now);
-        f->load[0]=100*ram.available/ram.total;f->load[1]=100*(ram.standby+ram.modified)/ram.total;
-        ram.low=ram.available;
-        for(int i=0;i<length;i++)ram.low=fmin(ram.low,frame(i)->load[0]*ram.total/100);
-    }else{
+        memoryDetails(now);setMemory(s,ram);
+    }else if(view!=H_GPU){
         double reading=cpuUsage(prior);if(isfinite(reading))cpu=reading;
-        BOOL hardware=!lastSensors||now-lastSensors>=.25;
-        if(hardware){temp=temperature();watts=power(64,now,counters);lastSensors=now;}
+        if(hardware){temp=temperature();watts=power(64,now,counters);}
+        s->cpu=cpu;s->temp=temp;s->power=watts;
         if(view==CORES){
-            sampleCores(f->load,now,hardware,prior,counters,coreWatts);
-            if(length>1)for(int j=0;j<threadCount&&j<64;j++)
-                if(!isfinite(f->load[j]))f->load[j]=frame(length-2)->load[j];
-        }
-        else{
-            if(recording&&(mask&RAM_LOG)){memoryDetails(now);usedRam=ram.total-ram.available;}
-            else{MEMORYSTATUSEX m={.dwLength=sizeof(m)};if(GlobalMemoryStatusEx(&m))usedRam=ram.total-m.ullAvailPhys/GIB;}
-            if(hardware){readGpu();readDrives(now);}
-            f->load[0]=cpu;f->load[1]=nv.load;
-            f->load[2]=100*usedRam/ram.total;f->load[3]=100*nv.used/nv.total;f->load[4]=maxBusy;
+            sampleCores(loads,now,hardware,prior,counters,coreWatts);
+            s->cores=f->cores;
+            for(int j=0;j<threadCount&&j<64;j++){
+                if(length>1&&!isfinite(loads[j]))loads[j]=frame(length-2)->cores[j];
+                f->cores[j]=loads[j];
+            }
+            for(int j=0;j<coreCount;j++)f->cores[threadCount+j]=coreWatts[j];
+        }else{
+            if(recording&&(mask&RAM_LOG))memoryDetails(now);
+            else{
+                MEMORYSTATUSEX m={.dwLength=sizeof(m)};
+                ram.available=GlobalMemoryStatusEx(&m)?m.ullAvailPhys/GIB:NAN;
+            }
+            s->ram=ram.total-ram.available;s->physical=ram.total;
+            if(hardware)readDrives(now);
+            s->busy=maxBusy;s->read=totalRead;s->write=totalWrite;
         }
     }
-    if(capture)capturePoint(now,view,f->load);
+    if(view==OVERVIEW||view==H_GPU){
+        if(hardware)readGpu();
+        s->gpu=nv.load;s->gtemp=nv.tempC;s->gpower=nv.power;s->clock=nv.mhz;
+        s->fan=nv.rpmPct;s->vram=nv.used;s->videoTotal=nv.total;
+    }
+    if(capture)capturePoint(now,view,view==CORES?loads:NULL);
     RECT dirty={0,70,w,h};InvalidateRect(window,&dirty,FALSE);
 }
 static void sample(void){sampleLive(FALSE);}
@@ -119,135 +156,6 @@ static const WCHAR *number(double val,int precision,const WCHAR *suffix){
     swprintf(p,56,L"%.*f%ls",precision,val,suffix);return p;
 }
 static const WCHAR *sizeText(double v){return v>0&&v<1?number(v*1024,0,L" MiB"):number(v,2,L" GiB");}
-static void plot(HDC dc,int x,int y,int width,int height,int index,COLORREF color){
-    if(height<1||width<1)return;
-    for(int i=0;i<=4;i++)fill(dc,x,y+i*height/4,width,1,line);
-    for(int i=0;i<=6;i++)fill(dc,x+i*width/6,y,1,height,line);
-    if(!length)return;
-    POINT pts[1026];int count=0;
-    for(int i=0;i<length;i++){
-        Frame *f=frame(i);double v=f->load[index];
-        if(!isfinite(v)){count=0;continue;}
-        pts[count++]=(POINT){x+width-(int)((frame(length-1)->at-f->at)*width/60),y+height-(int)(height*fmin(100,fmax(0,v))/100)};
-    }
-    if(!count)return;
-    POINT p=pts[count-1];
-    if(count>1){
-        pts[count]=(POINT){p.x,y+height};pts[count+1]=(POINT){pts[0].x,y+height};
-        SelectObject(dc,GetStockObject(NULL_PEN));SelectObject(dc,GetStockObject(DC_BRUSH));
-        SetDCBrushColor(dc,RGB((GetRValue(color)+105)/6,(GetGValue(color)+140)/6,(GetBValue(color)+190)/6));
-        Polygon(dc,pts,count+2);
-        SelectObject(dc,GetStockObject(DC_PEN));SetDCPenColor(dc,color);Polyline(dc,pts,count);
-        for(int i=0;i<count;i++)pts[i].y--;
-        Polyline(dc,pts,count);
-    }
-    SetDCBrushColor(dc,color);SelectObject(dc,GetStockObject(NULL_PEN));SelectObject(dc,GetStockObject(DC_BRUSH));
-    Ellipse(dc,p.x-3,p.y-3,p.x+4,p.y+4);
-}
-static BOOL offerSensors(void);
-static void overview(HDC dc){
-    label(dc,24,85,300,23,white,0,L"System overview");
-    label(dc,330,95,w-354,14,dim,1,L"Last 60 seconds   /   %ls refresh",intervalTitle(interval));
-    int cw=(w-64)/2,small=max(120,(h-200)/4),ch=h-199-small;
-    for(int i=0;i<2;i++){
-        int x=24+i*(cw+16),y=136,third=(cw-40)/3;COLORREF c=i?blue:mint;
-        card(dc,x,y,cw,ch);
-        label(dc,x+20,y+14,65,21,c,0,i?L"GPU":L"CPU");
-        label(dc,x+76,y+20,cw-(i?95:176),14,dim,1,L"%ls",i?nv.name:model);
-        const WCHAR *names[]={L"Load",L"Temperature",L"Power"};
-        double values[]={i?nv.load:cpu,i?nv.tempC:temp,i?nv.power:watts};
-        for(int j=0;j<3;j++){
-            int left=x+20+j*third;
-            label(dc,left,y+58,third,14,dim,0,L"%ls",names[j]);
-            label(dc,left,y+76,third,cw<450?24:28,j?white:c,0,L"%ls",number(values[j],j==2,j==0?L"%":j==1?L" °C":L" W"));
-        }
-        plot(dc,x+21,y+132,cw-42,ch-205,i,c);
-        label(dc,x+20,y+ch-68,100,12,dim,0,L"60 sec ago");
-        label(dc,x+20,y+ch-68,cw-40,12,dim,1,L"Load   •   0–100%%");
-        if(i)label(dc,x+20,y+ch-37,cw-40,14,dim,0,L"Clock  %ls       Fan  %ls",number(nv.mhz,0,L" MHz"),number(nv.rpmPct,0,L"%"));
-        else if(offerSensors())label(dc,x+20,y+ch-37,cw-230,14,dim,0,L"%d cores   ·   %d threads",coreCount,threadCount);
-        else label(dc,x+20,y+ch-37,cw-40,14,dim,0,L"%d cores   ·   %d threads   ·   %ls",coreCount,threadCount,sensorStatus);
-    }
-    int step=(w-32)/3,y=152+ch;
-    for(int i=0;i<3;i++){
-        int x=24+i*step,width=step-16;
-        COLORREF c=i==0?purple:i==1?gold:blue;
-        card(dc,x,y,width,small);
-        double used=i?nv.used:usedRam,total=i?nv.total:ram.total;
-        label(dc,x+16,y+11,85,18,c,0,i==0?L"RAM":i==1?L"VRAM":L"Disks");
-        label(dc,x+16,y+40,108,25,white,0,L"%ls",number(i==2?maxBusy:100*used/total,0,L"%"));
-        if(i==2)label(dc,x+16,y+small-32,width-27,13,dim,0,L"R  %ls    W  %ls",number(totalRead,1,L" MiB/s"),number(totalWrite,1,L" MiB/s"));
-        else label(dc,x+16,y+small-32,width-27,14,dim,0,L"%ls / %ls",number(used,1,L""),number(total,1,L" GiB"));
-        plot(dc,x+116,y+44,width-134,small-85,i+2,c);
-    }
-}
-static void coreView(HDC dc){
-    label(dc,134,85,150,22,white,0,L"CPU details");
-    if(!offerSensors())label(dc,284,90,w-510,16,dim,0,L"Package    %ls     /     %ls",number(temp,1,L" °C"),number(watts,1,L" W"));
-    label(dc,w-230,88,116,17,mint,1,L"%ls total",number(cpu,0,L"%"));
-    if(!coreCount){label(dc,24,150,500,16,dim,0,L"Processor topology unavailable");return;}
-    int cw=(w-84)/4,ch=(h-232)/2;
-    for(int i=0;i<8&&page*8+i<coreCount;i++){
-        int id=page*8+i,x=24+i%4*(cw+12),y=132+i/4*(ch+12),n=cores[id].count;
-        card(dc,x,y,cw,ch);
-        label(dc,x+14,y+10,95,17,white,0,L"Core %d",id);
-        double avg=0;int slot=(ch-70)/n;
-        for(int j=0;j<n;j++){
-            int k=logical[cores[id].first+j],top=y+60+j*slot;
-            COLORREF c=j?blue:mint;
-            double v=length?frame(length-1)->load[k]:NAN;avg+=v/n;
-            label(dc,x+14,top,100,13,dim,0,L"Thread %d",k);
-            label(dc,x+110,top,cw-124,13,c,1,L"%ls",number(v,1,L"%"));
-            if(slot>38)plot(dc,x+15,top+24,cw-30,slot-30,k,c);
-        }
-        label(dc,x+100,y+10,cw-114,17,mint,1,L"%ls",number(avg,1,L"%"));
-        label(dc,x+14,y+33,cw-28,14,gold,0,L"%ls",number(length?coreWatts[id]:NAN,2,L" W"));
-    }
-    label(dc,24,h-80,w-240,14,dim,0,length<2?L"Waiting for the next sample…":L"60 seconds   ·   Each thread shows 0–100%% busy time");
-    label(dc,w-225,h-80,201,14,dim,1,L"%d cores   /   %d threads",coreCount,threadCount);
-}
-static void ramView(HDC dc){
-    label(dc,134,86,180,22,white,0,L"RAM details");
-    label(dc,230,94,w-254,14,dim,1,L"%ls usable   /   Last 60 seconds",sizeText(ram.total));
-    int width=w-48,bar=width-36;
-    card(dc,24,132,width,144);
-    label(dc,42,144,220,16,white,0,L"Physical memory");
-    label(dc,280,146,w-322,14,dim,1,L"Standby memory is ready for reuse");
-    double parts[]={ram.active,ram.modified,ram.standby,ram.free};
-    COLORREF colors[]={purple,gold,blue,mint};
-    const WCHAR *labels[]={L"In use",L"Modified",L"Standby",L"Free + zeroed"};
-    int offset=0;double sum=0;
-    fill(dc,42,177,bar,17,line);
-    for(int i=0;i<4;i++){
-        int left=42+i*bar/4;
-        if(ram.total>0&&isfinite(parts[i])){
-            sum+=parts[i];int edge=(int)(bar*sum/ram.total+.5);
-            if(edge>offset)fill(dc,42+offset,177,edge-offset,17,colors[i]);
-            offset=edge;
-        }
-        fill(dc,left,214,8,8,colors[i]);
-        label(dc,left+15,207,bar/4-16,14,dim,0,L"%ls",labels[i]);
-        label(dc,left,228,bar/4-4,20,white,0,L"%ls",sizeText(parts[i]));
-    }
-    int half=(w-62)/2,trend=h-486;
-    for(int i=0;i<2;i++){
-        int x=24+i*(half+14),y=290;COLORREF c=i?blue:mint;
-        card(dc,x,y,half,trend);
-        label(dc,x+17,y+10,130,17,c,0,i?L"Cached":L"Available");
-        label(dc,x+140,y+6,half-157,21,white,1,L"%ls",sizeText(i?ram.standby+ram.modified:ram.available));
-        plot(dc,x+18,y+47,half-36,trend-85,i,c);
-        label(dc,x+17,y+trend-30,half-30,13,dim,0,i?L"Standby + modified   ·   Includes reusable data":L"Standby + free   ·   Low  %ls",sizeText(ram.low));
-    }
-    int y=h-182,mid=w/2;
-    card(dc,24,y,width,84);fill(dc,mid,y+15,1,54,line);
-    label(dc,42,y+10,300,14,dim,0,L"Committed / limit");
-    label(dc,42,y+34,half-110,20,white,0,L"%ls / %ls",number(ram.commit,1,L""),number(ram.limit,1,L" GiB"));
-    label(dc,mid-105,y+34,85,20,purple,1,L"%ls",number(100*ram.commit/ram.limit,0,L"%"));
-    label(dc,mid+20,y+10,half-30,14,dim,0,L"Pages read from storage");
-    label(dc,mid+20,y+34,half-30,20,white,0,L"%ls",number(ram.rate,0,L" pages/s"));
-    label(dc,24,h-84,width,14,dim,0,L"Watch for low available RAM and sustained page reads together. Games can also read pages when loading assets.");
-}
-
 #include "benchmark.h"
 #include "sensor_setup.h"
 #include "views.h"
@@ -280,16 +188,12 @@ static void draw(HDC dc,RECT r){
     }
     else if(view==BENCH)benchmarkView(dc);
     else if(view==SETTINGS)settingsView(dc);
-    else if(view==HISTORY)timelineView(dc);
+    else if(performance())timelineView(dc);
     else if(view==TASKS){
         label(dc,24,89,90,15,dim,0,L"Filter tasks");
         label(dc,352,89,210,14,dim,0,queryFailed?L"Query failed":L"%d of %d processes",shownCount,current.n);
         label(dc,24,h-80,w-48,14,dim,0,L"RAM %% uses total physical memory. Shared pages can count toward several processes.");
-    }else if(!length)label(dc,24,86,w-48,18,dim,0,L"Resume to collect samples.");
-    else if(view==OVERVIEW)overview(dc);
-    else if(view==RAM)ramView(dc);
-    else if(view==DISKS)diskView(dc);
-    else coreView(dc);
+    }
     fill(dc,0,h-46,w,1,line);
     label(dc,24,h-33,110,14,paused?gold:mint,0,paused?L"●   Paused":recording?L"●   Recording":L"●   Live");
     label(dc,140,h-33,w-164,14,dim,1,L"%ls    |    %ls    |    Total CPU  %ls    Main thread  %ls    RAM  %.1f MiB",
@@ -323,19 +227,17 @@ static void place(int id,int x,int y,int width,int height,BOOL visible){
 }
 static void layout(void){
     if(!grid)return;
-    BOOL home=view==OVERVIEW,settings=view==SETTINGS,timeline=view==HISTORY;
-    int small=max(120,(h-200)/4),bottom=h-47-small,step=(w-32)/3;
+    BOOL settings=view==SETTINGS,perf=performance(),timeline=perf&&recording;
     place(OVERVIEW,152,17,118,34,TRUE);place(TASKS,274,17,73,34,TRUE);
-    place(HISTORY,351,17,82,34,TRUE);
+    int slot=min(64,(w-520)/6);
+    for(int i=0;i<6;i++)place(ZOOM30+i,24+i*slot,82,slot-3,35,timeline);
+    place(LATEST,30+6*slot,82,85,35,timeline);
     place(GUIDE,w-413,17,104,34,TRUE);place(SETTINGS,w-305,17,89,34,TRUE);
     place(INTERVAL,w-212,17,100,34,TRUE);place(PAUSE,w-108,17,86,34,TRUE);
-    place(CORES,24+(w-64)/2-93,147,80,30,home);
-    place(RAM,24+step-109,bottom+7,80,30,home);
-    place(DISKS,24+3*step-109,bottom+7,80,30,home);
-    place(NEXT,w-108,85,84,34,(view==CORES&&coreCount>8)||(view==DISKS&&diskCount>3));
-    place(RESCAN,w-211,85,95,34,view==DISKS);
+    place(CORES,0,0,0,0,FALSE);place(RAM,0,0,0,0,FALSE);
+    place(RESCAN,351,17,92,34,view==DISKS);
     place(END_TASK,w-124,82,100,34,view==TASKS);
-    place(RETURN_VIEW,24,83,98,34,settings||view==EXEC_PAGE||view==BENCH||view==CORES||view==RAM||view==DISKS);
+    place(RETURN_VIEW,24,83,98,34,settings||view==EXEC_PAGE||view==BENCH);
     place(BENCH,view==EXEC_PAGE?w-178:357,81,132,34,settings||view==EXEC_PAGE);
     place(EXEC_PAGE,497,81,115,34,settings);
     for(int i=0;i<MODE_COUNT;i++)place(MODE0+i,35,207+i*51,146,35,view==EXEC_PAGE);
@@ -344,22 +246,22 @@ static void layout(void){
     place(RUN_TEST,w-205,139,160,35,view==BENCH);
     for(int i=0;i<3;i++)place(SHORT_TEST+i,186+i*82,139,76,35,view==BENCH);
     place(APPLY,260,169,85,33,settings);
-    place(SENSORS,home?24+(w-64)/2-218:settings?w-248:284,home?bottom-61:settings?169:83,
-        202,33,offerSensors()&&(home||settings||view==CORES));
+    place(SENSORS,settings?w-248:w-226,settings?169:h-79,202,32,offerSensors()&&(view==OVERVIEW||settings||view==CORES));
     for(int i=0;i<3;i++)place(PRESET1+i,367+i*73,169,66,33,settings);
-    place(RECORD,settings?w-183:w-160,settings?265:83,136,35,settings||timeline);
+    place(RECORD,settings?w-183:w-160,settings?265:82,136,35,settings||perf);
     place(ADAPT,w-183,314,136,33,settings);
     place(BATCH,502,314,114,33,settings);
-    place(RANGES,577,126,115,33,timeline);
+    place(RANGES,w-139,126,115,33,timeline);
     place(TRAY,w-183,493,136,35,settings);
-    place(LIVE,w-308,83,73,35,timeline);place(CLEAR,w-231,83,67,35,timeline);
+    place(CLEAR,w-231,82,67,35,timeline);
     int segment=(w-82)/6;
     for(int i=0;i<6;i++)place(LOG_CPU+i,44+i*segment,380,segment-7,35,settings);
     for(int i=0;i<5;i++){
         place(FREQ1+i,153+i*68,314,62,33,settings);
-        place(H_SUM+i,25+i*110,126,103,33,timeline);
+        place(H_SUM+i,24+i*102,126,98,33,perf);
     }
-    place(H_NEXT,w-150,126,125,33,timeline&&samples&&((detailMode==1&&coreCount>8)||(detailMode==4&&point(selectedPoint())->count>3)));
+    place(H_NEXT,w-242,126,96,33,perf&&((detailMode==1&&coreCount>8)||
+        (detailMode==4&&(timeline?(chartSamples()&&point(selectedPoint())->count>3):diskCount>3))));
     MoveWindow(intervalEdit,44,170,114,32,TRUE);
     ShowWindow(intervalEdit,settings?SW_SHOWNA:SW_HIDE);
     MoveWindow(searchBox,115,86,220,28,TRUE);
@@ -416,11 +318,15 @@ static void showInterval(void){
 }
 static void changeView(int next){
     if(next==SETTINGS && view!=SETTINGS&&view!=EXEC_PAGE&&view!=BENCH)returnView=view;
-    if(view==HISTORY&&next!=HISTORY)releaseCharts();
+    if(next==TASKS||next==SETTINGS||next==BENCH||next==EXEC_PAGE)releaseCharts();
     if(view==TASKS&&next!=TASKS)freeRows();
-    if(next!=OVERVIEW&&!gpuRecording())releaseGpu();
+    if(next!=OVERVIEW&&next!=H_GPU&&!gpuRecording())releaseGpu();
     if(pending)publishBatch(seconds());
-    lastHardware=0;view=next;page=0;resetSamples();
+    for(int i=0;i<COUNT(sections);i++)if(next==sections[i]){
+        if(detailMode!=i)detailPage=0;
+        detailMode=i;break;
+    }
+    lastHardware=0;view=next;chartCount=0;resetSamples();
     if(!recording||!(mask&DISK_LOG)){diskStamp=0;for(int i=0;i<diskCount;i++)drives[i].ready=FALSE;}
     if(view==SETTINGS)showInterval();
     if(view==DISKS)scanDrives();
@@ -445,8 +351,10 @@ static void updateOptions(void){
     for(int i=1;i<LAST;i++)InvalidateRect(buttons[i],NULL,FALSE);
 }
 static void changeRecording(void){
-    savePreferences();updateOptions();armHistory();
-    if(!gpuRecording()&&view!=OVERVIEW)releaseGpu();
+    cursor=0;windowZoom=-1;releaseCharts();
+    savePreferences();updateOptions();armHistory();layout();
+    if(!recording&&performance()&&!length)sample();
+    if(!gpuRecording()&&view!=OVERVIEW&&view!=H_GPU)releaseGpu();
     InvalidateRect(window,NULL,FALSE);
 }
 static void command(int id){
@@ -463,9 +371,25 @@ static void command(int id){
         if(period!=periods[id-FREQ1]){period=periods[id-FREQ1];changeRecording();}
         return;
     }
+    if(id>=ZOOM30&&id<=ZOOM_ALL){
+        zoom=id-ZOOM30;updateOptions();InvalidateRect(window,NULL,FALSE);return;
+    }
     if(id>=H_SUM&&id<=H_DISK){
-        detailMode=id-H_SUM;detailPage=0;layout();updateOptions();
-        InvalidateRect(window,NULL,FALSE);return;
+        int section=id-H_SUM;
+        if(view==sections[section])return;
+        if(!recording||!performance()){changeView(sections[section]);return;}
+        // Browsing the same timeline must not flush a batch or postpone the next tick.
+        detailMode=section;detailPage=0;view=sections[section];chartCount=0;
+        resetSamples();
+        if(!gpuRecording()&&view!=OVERVIEW&&view!=H_GPU)releaseGpu();
+        if(mask!=ALL_LOG)sample();
+        if(mask&CPU_LOG){prior[64]=recordedTimes[64];counters[64]=recordedEnergy[64];}
+        if(mask&CORE_LOG){
+            memcpy(prior,recordedTimes,64*sizeof(Times));
+            memcpy(counters,recordedEnergy,64*sizeof(Energy));
+        }
+        if(mask&RAM_LOG){previousPages=recordedPages;pageTime=recordedPageTime;}
+        layout();updateOptions();InvalidateRect(window,NULL,FALSE);return;
     }
     if(id==H_NEXT){
         detailPage++;InvalidateRect(window,NULL,FALSE);return;
@@ -489,7 +413,8 @@ static void command(int id){
     case SHORT_TEST:case MID_TEST:case LONG_TEST:
         if(!bench.running)bench.duration=durations[id-SHORT_TEST];
         break;
-    case OVERVIEW:case TASKS:case CORES:case RAM:case DISKS:case HISTORY:case SETTINGS:
+    case LATEST:cursor=0;windowZoom=-1;break;
+    case OVERVIEW:case TASKS:case CORES:case RAM:case DISKS:case SETTINGS:
         if(view!=id)changeView(id);else if(id==CORES||id==RAM)changeView(OVERVIEW);
         break;
     case GUIDE:
@@ -522,14 +447,13 @@ static void command(int id){
         recording=!recording;emptySelection=FALSE;changeRecording();break;
     case TRAY:
         hideToTray=!hideToTray;savePreferences();updateOptions();break;
-    case CLEAR:clearHistory();releaseCharts();updateOptions();if(recording)recordPoint();layout();break;
-    case LIVE:cursor=0;break;
+    case CLEAR:windowZoom=-1;clearHistory();releaseCharts();updateOptions();if(recording)recordPoint();layout();break;
     case RESCAN:changeView(DISKS);break;
     case PAUSE:
         paused=!paused;SetWindowTextW(buttons[id],paused?L"Resume":L"Pause");
         if(!paused){resetSamples();impactTime=0;ownCpu=ownThread=NAN;snapshotTime=0;current.n=0;sample();}
         arm();armHistory();break;
-    case NEXT:page=(page+1)%max(1,view==DISKS?(diskCount+2)/3:(coreCount+7)/8);break;
+    case NEXT:detailPage++;break;
     case END_TASK:endTask(window);break;
     }
     InvalidateRect(window,NULL,FALSE);
@@ -559,10 +483,10 @@ static LRESULT CALLBACK listProc(HWND child,UINT msg,WPARAM wp,LPARAM lp,UINT_PT
 }
 static void createControls(HWND owner){
     const WCHAR *names[]={L"",L"Performance",L"Tasks",L"Details  ›",L"Details  ›",L"Sensor guide",L"2 s",L"Pause",L"Next  ›",L"End task",
-        L"Details  ›",L"History",L"Settings",L"Apply",L"Start recording",L"Off",L"‹  Back",L"Latest",L"Clear",L"Rescan",L"1 s",L"2 s",L"5 s",
+        L"Details  ›",L"Settings",L"Apply",L"Start recording",L"Off",L"‹  Back",L"Latest",L"Clear",L"Rescan",L"1 s",L"2 s",L"5 s",
         L"1 s",L"2 s",L"5 s",L"10 s",L"30 s",L"CPU",L"GPU",L"RAM",L"VRAM",L"Disks",L"Cores",
         L"Summary",L"Cores",L"GPU",L"Memory",L"Disks",L"Next  ›",L"Benchmark",L"Run comparison",L"1 min",L"3 min",L"5 min",
-        L"Test modes",L"Execution",L"Standard",L"Below normal",L"Eco",L"Prefer low",L"Pinned",L"Gaming",L"Text results",L"Adaptive",L"Batch",L"Average",L"Enable advanced sensors"};
+        L"Test modes",L"Execution",L"Standard",L"Below normal",L"Eco",L"Prefer low",L"Pinned",L"Gaming",L"Text results",L"Adaptive",L"Batch",L"Average",L"Enable advanced sensors",L"30s",L"1m",L"5m",L"15m",L"1h",L"All"};
     _Static_assert(COUNT(names)==LAST,"Missing button caption");
     for(int i=1;i<LAST;i++)
         buttons[i]=CreateWindowW(L"BUTTON",names[i],WS_CHILD|WS_TABSTOP|BS_OWNERDRAW|(i<NEXT?WS_VISIBLE:0),0,0,0,0,owner,(HMENU)(INT_PTR)i,NULL,NULL);
@@ -626,26 +550,28 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }
         return n;
     }
-    case WM_DEVICECHANGE:scanned=FALSE;page=0;if(view==DISKS&&!inTray&&!IsIconic(hwnd))PostMessageW(hwnd,WM_COMMAND,RESCAN,0);return 0;
+    case WM_DEVICECHANGE:scanned=FALSE;detailPage=0;if(view==DISKS&&!inTray&&!IsIconic(hwnd))PostMessageW(hwnd,WM_COMMAND,RESCAN,0);return 0;
     case WM_MOUSEWHEEL:
-        if(view==HISTORY&&samples){
+        if(performance()&&recording&&chartSamples()){
             int steps=-GET_WHEEL_DELTA_WPARAM(wp)/120;
             if(LOWORD(wp)&MK_SHIFT)scrollSamples(steps);
             else if(steps){
                 double at=point(selectedPoint())->at+steps*30.;
-                cursor=at>=point(samples-1)->at?0:fmax(point(0)->at,at);
+                cursor=at>=point(chartSamples()-1)->at?0:fmax(point(0)->at,at);
                 InvalidateRect(hwnd,NULL,FALSE);
             }
             return 0;
         }
         break;
     case WM_LBUTTONDOWN:
-        if(view==HISTORY&&samples&&startScrub((short)LOWORD(lp),(short)HIWORD(lp)))return 0;
+        if(performance()&&startScrub((short)LOWORD(lp),(short)HIWORD(lp)))return 0;
         break;
     case WM_MOUSEMOVE:if(dragging){selectX((short)LOWORD(lp));return 0;}break;
     case WM_CAPTURECHANGED:dragging=FALSE;break;
     case WM_LBUTTONUP:if(dragging){dragging=FALSE;ReleaseCapture();return 0;}break;
-    case WM_CREATE:window=hwnd;createControls(hwnd);return 0;
+    case WM_CREATE:window=hwnd;styleTitleBar(hwnd);createControls(hwnd);return 0;
+    case WM_THEMECHANGED:case WM_SETTINGCHANGE:case WM_DWMCOMPOSITIONCHANGED:
+        styleTitleBar(hwnd);break;
     case WM_GETMINMAXINFO:{
         MINMAXINFO *mi=(void*)lp;mi->ptMinTrackSize=(POINT){880,650};return 0;
     }
@@ -670,8 +596,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(firstTick&&wp==firstTick)arm();
         if(wp==1)sampleLive(TRUE);
         if(wp==2&&recording&&!paused){
-            double previousBatch=batchAt;recordPoint();
-            if(previousBatch!=batchAt&&!inTray&&!IsIconic(hwnd)&&view==HISTORY){measureSelf(seconds());InvalidateRect(hwnd,NULL,FALSE);}
+            recordPoint();
         }
         return 0;
     case WM_CTLCOLOREDIT:SetTextColor((HDC)wp,white);SetBkColor((HDC)wp,panel);return (LRESULT)panelBrush;
@@ -696,9 +621,10 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     }
     case WM_DRAWITEM:{
         DRAWITEMSTRUCT *d=(void*)lp;int id=d->CtlID;
-        BOOL active=(id==ADAPT&&adaptive)||(id==MODE0+execution)||(id>=SHORT_TEST&&id<=LONG_TEST&&durations[id-SHORT_TEST]==bench.duration)||id==view||(id==OVERVIEW&&(view==RAM||view==CORES||view==DISKS))||(id==TRAY&&hideToTray)||(id==RECORD&&recording)
+        BOOL active=(id==ADAPT&&adaptive)||(id==MODE0+execution)||(id>=SHORT_TEST&&id<=LONG_TEST&&durations[id-SHORT_TEST]==bench.duration)||id==view||(id==OVERVIEW&&performance())||(id==TRAY&&hideToTray)||(id==RECORD&&recording)
             ||(id>=FREQ1&&id<=FREQ30&&periods[id-FREQ1]==period)
             ||(id>=LOG_CPU&&id<=LOG_CORE&&(mask&(1<<(id-LOG_CPU))))
+            ||(id==LATEST&&!cursor)||(id>=ZOOM30&&id<=ZOOM_ALL&&id-ZOOM30==zoom)
             ||(id>=H_SUM&&id<=H_DISK&&id-H_SUM==detailMode);
         COLORREF c=id==RAM?purple:id==DISKS?blue:active||id==CORES?mint:(d->itemState&ODS_DISABLED)?dim:id==END_TASK?RGB(255,152,152):white;
         HDC dc=d->hDC;RECT r=d->rcItem;
@@ -754,7 +680,7 @@ int WINAPI WinMain(HINSTANCE inst,HINSTANCE prev,LPSTR args,int show){
     ShowWindow(window,show);
     started=TRUE;
     armHistory();
-    changeView(strstr(args,"--tasks")?TASKS:strstr(args,"--cores")?CORES:strstr(args,"--ram")?RAM:strstr(args,"--disks")?DISKS:OVERVIEW);
+    changeView(strstr(args,"--tasks")?TASKS:strstr(args,"--cores")?CORES:strstr(args,"--gpu")?H_GPU:strstr(args,"--ram")?RAM:strstr(args,"--disks")?DISKS:OVERVIEW);
     if(temporary&&strstr(args,"--probe")){
         SetWindowTextW(window,L"Pulse tray benchmark");
         ShowWindow(window,SW_SHOWMINNOACTIVE);
@@ -767,7 +693,7 @@ int WINAPI WinMain(HINSTANCE inst,HINSTANCE prev,LPSTR args,int show){
         }
         if(msg.message==WM_KEYDOWN&&view==SETTINGS&&msg.wParam==VK_RETURN&&msg.hwnd==intervalEdit){command(APPLY);continue;}
         if(msg.message==WM_KEYDOWN&&msg.wParam==VK_ESCAPE){command(RETURN_VIEW);continue;}
-        if(msg.message==WM_KEYDOWN&&view==HISTORY&&(msg.wParam==VK_LEFT||msg.wParam==VK_RIGHT)){
+        if(msg.message==WM_KEYDOWN&&performance()&&recording&&(msg.wParam==VK_LEFT||msg.wParam==VK_RIGHT)){
             scrollSamples(msg.wParam==VK_RIGHT?1:-1);continue;
         }
         if(msg.message==WM_KEYDOWN&&msg.wParam==VK_TAB){
